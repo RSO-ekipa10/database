@@ -27,8 +27,73 @@ superuser:
   name: postgres
   passwordKey: POSTGRES_PASSWORD
 
-# Server settings, passed as "-c name=value". Small on purpose: about 80 connections at most, a 128 MB buffer cache,
-# and WAL capped at 512 MB so a burst of writes cannot fill the small volume.
+# The database of every service that keeps data, with the login role that owns it (the names of the local init script,
+# infrastructure/local/postgres/init). The setup Job creates what is missing after every deploy; the access test then
+# proves that each role reaches its own database and no other.
+#   name             the database
+#   role             the service's login role; it owns the database and has no other right on the server
+#   passwordKey      the key of its password in the Secret
+#   app              the label app.kubernetes.io/name of the service's Pods (its chart name), for the NetworkPolicy
+#   connectionLimit  the role's CONNECTION LIMIT, a bulkhead: a service whose pool leaks cannot take every connection
+#                    of the server. The services' pools hold 5 (DATABASE_POOL_MAX), so 10 lets two Pods overlap during
+#                    a rolling update. PostgreSQL checks this limit before anything else, so a role at its limit is
+#                    refused on every database, the access test's login included ("too many connections for role"):
+#                    keep one connection free per role. The limits together, plus 5 for the superuser and maintenance,
+#                    must fit into config.max_connections; the render fails otherwise.
+#   extraRoles       more login roles of the same service, e.g. a runtime role apart from the owner that runs the
+#                    migrations (ADR-056). Each may only CONNECT to this database; the service's migrations grant it
+#                    the rest. Each needs name, passwordKey and connectionLimit, e.g.
+#                      - name: trading_app
+#                        passwordKey: TRADING_APP_DB_PASSWORD
+#                        connectionLimit: 10
+databases:
+  - name: tenants
+    role: tenants
+    passwordKey: TENANTS_DB_PASSWORD
+    app: tenants
+    connectionLimit: 10
+    extraRoles: []
+  - name: payments
+    role: payments
+    passwordKey: PAYMENTS_DB_PASSWORD
+    app: payments
+    connectionLimit: 10
+    extraRoles: []
+  - name: audit
+    role: audit
+    passwordKey: AUDIT_DB_PASSWORD
+    app: audit
+    connectionLimit: 10
+    extraRoles: []
+  - name: markets
+    role: markets
+    passwordKey: MARKETS_DB_PASSWORD
+    app: markets
+    connectionLimit: 10
+    extraRoles: []
+  - name: trading
+    role: trading
+    passwordKey: TRADING_DB_PASSWORD
+    app: trading
+    connectionLimit: 10
+    extraRoles: []
+  - name: market_data
+    role: market_data
+    passwordKey: MARKET_DATA_DB_PASSWORD
+    app: market-data
+    connectionLimit: 10
+    extraRoles: []
+  # identity's Keycloak. Its pool stays at 15 or below (KC_DB_POOL_MAX_SIZE, README "Deploy"), which leaves room for
+  # the access test, an admin session and a second Keycloak Pod during a rollout.
+  - name: keycloak
+    role: keycloak
+    passwordKey: KEYCLOAK_DB_PASSWORD
+    app: identity
+    connectionLimit: 20
+    extraRoles: []
+
+# Server settings, passed as "-c name=value". Small on purpose: the limits above use 80 of the 100 connections, the
+# buffer cache is 128 MB, and WAL is capped at 512 MB so a burst of writes cannot fill the small volume.
 config:
   max_connections: "100"
   shared_buffers: 128MB
@@ -56,3 +121,29 @@ persistence:
 # every pooled connection. 60 s leave time for the shutdown checkpoint; only then does the kubelet kill the server
 # (crash recovery at the next start).
 terminationGracePeriodSeconds: 60
+
+# The hook Job that creates the roles and databases after every install and upgrade. Its deadline stays below the
+# pipeline's 5 minute Helm timeout, so a hung Job fails the deploy with its own reason.
+setupJob:
+  backoffLimit: 3
+  activeDeadlineSeconds: 240
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+
+# The "helm test" Pod that logs in as every role.
+test:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+
+# The organization's workflow sets podAnnotations.checksum/app-env, a hash of DATABASE_ENV. Only the setup Job's Pod
+# gets it: the server reads the Secret at initdb alone, so a new password must not restart it, and the Job runs on
+# every deploy anyway and applies the new passwords.
+podAnnotations: {}

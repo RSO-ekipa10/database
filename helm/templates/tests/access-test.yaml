@@ -1,0 +1,29 @@
+# "helm test": every role of roles.conf logs in, reaches its own database and is refused on every other one
+# (files/check-access.sh). The pipeline runs it after each deploy and rolls back when it fails.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "database.name" . }}-access-test
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  {{- include "database.podSecurity" . | nindent 2 }}
+  restartPolicy: Never
+  containers:
+    - name: access-test
+      image: {{ include "database.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command: ["sh", "/etc/postgres-setup/check-access.sh"]
+      env:
+        {{- include "database.clientEnv" . | nindent 8 }}
+      resources:
+        {{- toYaml .Values.test.resources | nindent 8 }}
+      {{- include "database.containerSecurity" . | nindent 6 }}
+      volumeMounts:
+        {{- include "database.clientMounts" . | nindent 8 }}
+  volumes:
+    {{- include "database.clientVolumes" . | nindent 4 }}

@@ -1,11 +1,18 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "title": "Values of the database chart",
-  "description": "Refuses what would break the contract with the services (the Service postgres on port 5432, the superuser name), unknown keys at every level, an image without a digest, and anything but a key name where a password would go: passwords live only in the Secret named by existingSecret.",
+  "description": "Refuses what would break the contract with the services (the Service postgres on port 5432, the superuser name), unknown keys at every level, an image without a digest, and anything but a key name where a password would go: passwords live only in the Secret named by existingSecret. Names used twice and a connection budget over max_connections fail in the template (database.rolesConf in _helpers.tpl), which sees the whole list.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["serviceName", "port", "image", "existingSecret", "superuser", "config", "resources", "persistence", "terminationGracePeriodSeconds"],
+  "required": ["serviceName", "port", "image", "existingSecret", "superuser", "databases", "config", "resources", "persistence", "terminationGracePeriodSeconds", "setupJob", "test", "podAnnotations"],
   "definitions": {
+    "sqlName": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_]{0,62}$",
+      "not": { "pattern": "^pg_" },
+      "description": "A database or role name PostgreSQL takes without quotes, at most 63 bytes; pg_ is reserved for the system's roles"
+    },
+    "connectionLimit": { "type": "integer", "minimum": 1, "maximum": 100 },
     "passwordKey": {
       "type": "string",
       "pattern": "^[A-Z][A-Z0-9_]*_PASSWORD$",
@@ -63,8 +70,41 @@
       "additionalProperties": false,
       "required": ["name", "passwordKey"],
       "properties": {
-        "name": { "const": "postgres", "description": "The image's default superuser; the probes use it" },
+        "name": { "const": "postgres", "description": "The image's default superuser; the probes and the setup Job use it" },
         "passwordKey": { "$ref": "#/definitions/passwordKey" }
+      }
+    },
+    "databases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "role", "passwordKey", "app", "connectionLimit", "extraRoles"],
+        "properties": {
+          "name": { "$ref": "#/definitions/sqlName" },
+          "role": { "$ref": "#/definitions/sqlName" },
+          "passwordKey": { "$ref": "#/definitions/passwordKey" },
+          "app": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+            "description": "The label app.kubernetes.io/name on the service's Pods"
+          },
+          "connectionLimit": { "$ref": "#/definitions/connectionLimit" },
+          "extraRoles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "passwordKey", "connectionLimit"],
+              "properties": {
+                "name": { "$ref": "#/definitions/sqlName" },
+                "passwordKey": { "$ref": "#/definitions/passwordKey" },
+                "connectionLimit": { "$ref": "#/definitions/connectionLimit" }
+              }
+            }
+          }
+        }
       }
     },
     "config": {
@@ -86,6 +126,29 @@
         "storageClassName": { "type": "string" }
       }
     },
-    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30, "maximum": 300 }
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30, "maximum": 300 },
+    "setupJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backoffLimit", "activeDeadlineSeconds", "resources"],
+      "properties": {
+        "backoffLimit": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 60, "maximum": 280, "description": "Ends before the pipeline's Helm timeout of 5 minutes" },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resources"],
+      "properties": {
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "podAnnotations": {
+      "type": "object",
+      "description": "From the organization's workflow (checksum/app-env); only the setup Job's Pod carries them",
+      "additionalProperties": { "type": "string" }
+    }
   }
 }
