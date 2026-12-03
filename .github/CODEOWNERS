@@ -1,0 +1,4 @@
+# Every service keeps its data here: the pipeline, the chart and the test scripts belong to both team members.
+/.github/ @radov02 @DominikkMaximus
+/helm/ @radov02 @DominikkMaximus
+/scripts/ @radov02 @DominikkMaximus

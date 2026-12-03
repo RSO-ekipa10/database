@@ -1,0 +1,21 @@
+# Secrets and local files never go into the repository.
+.env
+.env.*
+!.env.example
+*.env
+# Rendered manifests of local checks.
+render-*.yaml
+reports/
+__pycache__/
+
+# Secrets and machine-local settings
+*.pem
+
+# Logs, editor and OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

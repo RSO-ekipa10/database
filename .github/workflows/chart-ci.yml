@@ -1,0 +1,90 @@
+# Checks of the database chart itself, next to the organization's service pipeline (RSO-ekipa10/.github,
+# service-ci-cd.yml), which ci-cd.yml calls with build-image: false and which also deploys the chart. The shared
+# workflow does not know the database, so this file keeps what only the database needs: workflow lint, strict chart
+# lint, the rendered manifests against the Kubernetes schemas of the cluster's version, the rules of the database and
+# the schema refusals. Nothing here deploys.
+#
+# Called by ci-cd.yml from a job with the id "chart-rules", so the check is "chart-rules / test"; the job id test is
+# part of that name, rename it only together with the branch ruleset.
+#
+# Actions are pinned to full commit SHAs (the SHAs of the organization's workflow); the tool versions under "env"
+# are bumped by hand.
+name: chart-ci
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # bash by name also sets pipefail: a failing command on the left of a pipe fails the step.
+    shell: bash
+
+env:
+  HELM_VERSION: v4.3.1 # Helm 4 (ADR-047), as in the organization's workflow
+  ACTIONLINT_IMAGE: docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+  KUBERNETES_VERSION: 1.35.0 # schema version of the kinds: the cluster's minor version
+  NAMESPACE: prod
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint the workflows (actionlint with shellcheck)
+        run: docker run --rm -v "$PWD":/repo -w /repo "$ACTIONLINT_IMAGE" -color
+
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Helm is version 4
+        run: |
+          version=$(helm version --short)
+          echo "$version"
+          [[ "$version" == v4.* ]] || { echo "::error::expected Helm 4 ($HELM_VERSION), got $version"; exit 1; }
+
+      - name: Chart lint (default, dev and prod values)
+        run: |
+          helm lint helm --namespace "$NAMESPACE" --strict
+          helm lint helm --namespace "$NAMESPACE" --strict -f helm/values-dev.yaml
+          helm lint helm --namespace "$NAMESPACE" --strict -f helm/values-prod.yaml
+
+      - name: Manifests match the Kubernetes schemas (dev and prod values)
+        run: |
+          for values in dev prod; do
+            echo "::group::database chart, $values values"
+            helm template database helm --namespace "$NAMESPACE" -f "helm/values-$values.yaml" > "render-$values.yaml"
+            docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary -kubernetes-version "$KUBERNETES_VERSION" - < "render-$values.yaml"
+            echo "::endgroup::"
+          done
+
+      - name: Rules of the database (what the services and the plan rely on)
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          for values in dev prod; do
+            file="render-$values.yaml"
+            # The client Service is postgres: every DATABASE_URL and identity's KC_DB_URL use postgres:5432.
+            names=$(helm template database helm --namespace "$NAMESPACE" -f "helm/values-$values.yaml" --show-only templates/services.yaml | grep -c -E '^  name: postgres$')
+            [[ "$names" == 1 ]] || die "$values: the client Service is not called postgres"
+            # ClusterIP only: never a load balancer, a node port or a host port.
+            if grep -n -E 'type: (LoadBalancer|NodePort)|nodePort:|hostPort:|hostNetwork:' "$file"; then die "$values: the database is reachable from outside the cluster"; fi
+            # One server, its data on a claim.
+            grep -q -E '^kind: StatefulSet$' "$file" || die "$values: no StatefulSet"
+            grep -q -E '^  replicas: 1$' "$file" || die "$values: the StatefulSet is not one replica"
+            grep -q -E 'volumeClaimTemplates:' "$file" || die "$values: the data has no PersistentVolumeClaim"
+            # Every image by digest.
+            if grep -E '^[[:space:]]+image:' "$file" | grep -v -q '@sha256:[a-f0-9]\{64\}'; then die "$values: an image is not pinned by digest"; fi
+            # Passwords come only from the existing Secret: the chart never renders one.
+            if grep -q -E '^kind: Secret$' "$file"; then die "$values: the chart renders a Secret"; fi
+          done
+
+      - name: The values schema refuses what it promises to refuse
+        run: scripts/schema-refusals.sh
