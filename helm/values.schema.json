@@ -4,7 +4,7 @@
   "description": "Refuses what would break the contract with the services (the Service postgres on port 5432, the superuser name), unknown keys at every level, an image without a digest, and anything but a key name where a password would go: passwords live only in the Secret named by existingSecret. Names used twice and a connection budget over max_connections fail in the template (database.rolesConf in _helpers.tpl), which sees the whole list.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["serviceName", "port", "image", "existingSecret", "superuser", "databases", "config", "resources", "persistence", "terminationGracePeriodSeconds", "setupJob", "test", "podAnnotations"],
+  "required": ["serviceName", "port", "image", "existingSecret", "superuser", "databases", "config", "resources", "persistence", "terminationGracePeriodSeconds", "setupJob", "test", "networkPolicy", "podAnnotations"],
   "definitions": {
     "sqlName": {
       "type": "string",
@@ -143,6 +143,14 @@
       "required": ["resources"],
       "properties": {
         "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" }
       }
     },
     "podAnnotations": {

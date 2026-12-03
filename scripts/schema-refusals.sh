@@ -42,6 +42,7 @@ refuses "an image without a digest" --set-string 'image.digest='
 refuses "another major version" --set-string 'image.tag=17.6-alpine'
 refuses "a CPU limit" --set-string 'resources.limits.cpu=500m'
 refuses "connection limits that leave no room in max_connections" --set-string 'config.max_connections=60'
+refuses "the NetworkPolicy switch as text" --set-string 'networkPolicy.enabled=yes'
 
 # The list of databases: --set on one item would replace the whole list (Helm does not merge lists), so each case
 # edits a copy of a complete values file.

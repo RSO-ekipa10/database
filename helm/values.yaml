@@ -1,7 +1,7 @@
 # Values of the database chart: one PostgreSQL 18 server for every Chance service that keeps data (plan DM-01,
-# ADR-029). The sizes here are the prod sizes (one small node, README "Memory and disk"). Each value has its reason
-# next to it; values.schema.json refuses typos, other names for the Service and anything but a key name where a
-# password would go.
+# ADR-029). The sizes here are the prod sizes (one small node, README "Memory and disk"); values-prod.yaml switches the
+# NetworkPolicy on. Each value has its reason next to it; values.schema.json refuses typos, other names for the Service
+# and anything but a key name where a password would go.
 
 # The client Service. identity's chart fixes jdbc:postgresql://postgres:5432/keycloak and every service's
 # DATABASE_URL uses the same host and port, so the schema refuses any other name or port.
@@ -142,6 +142,11 @@ test:
       memory: 32Mi
     limits:
       memory: 64Mi
+
+# Off by default, as in the other charts; values-prod.yaml switches it on. When on, port 5432 admits only the Pods
+# named by databases[].app and this release's setup Job and access test.
+networkPolicy:
+  enabled: false
 
 # The organization's workflow sets podAnnotations.checksum/app-env, a hash of DATABASE_ENV. Only the setup Job's Pod
 # gets it: the server reads the Secret at initdb alone, so a new password must not restart it, and the Job runs on
