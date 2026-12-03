@@ -1,0 +1,49 @@
+# Used by scripts/test-setup.sh and scripts/schema-refusals.sh on top of the prod values: the databases of values.yaml
+# with one extra login role for trading (its runtime role, ADR-056), so the tests cover extraRoles too. Helm replaces
+# a list as a whole, so every database is repeated here; schema-refusals.sh fails when they drift from values.yaml.
+databases:
+  - name: tenants
+    role: tenants
+    passwordKey: TENANTS_DB_PASSWORD
+    app: tenants
+    connectionLimit: 10
+    extraRoles: []
+  - name: payments
+    role: payments
+    passwordKey: PAYMENTS_DB_PASSWORD
+    app: payments
+    connectionLimit: 10
+    extraRoles: []
+  - name: audit
+    role: audit
+    passwordKey: AUDIT_DB_PASSWORD
+    app: audit
+    connectionLimit: 10
+    extraRoles: []
+  - name: markets
+    role: markets
+    passwordKey: MARKETS_DB_PASSWORD
+    app: markets
+    connectionLimit: 10
+    extraRoles: []
+  - name: trading
+    role: trading
+    passwordKey: TRADING_DB_PASSWORD
+    app: trading
+    connectionLimit: 10
+    extraRoles:
+      - name: trading_app
+        passwordKey: TRADING_APP_DB_PASSWORD
+        connectionLimit: 10
+  - name: market_data
+    role: market_data
+    passwordKey: MARKET_DATA_DB_PASSWORD
+    app: market-data
+    connectionLimit: 10
+    extraRoles: []
+  - name: keycloak
+    role: keycloak
+    passwordKey: KEYCLOAK_DB_PASSWORD
+    app: identity
+    connectionLimit: 20
+    extraRoles: []

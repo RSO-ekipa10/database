@@ -1,0 +1,46 @@
+# Brings the roles and databases in line with roles.conf after every install and upgrade (files/setup-databases.sh).
+# As a hook it is waited for: when it fails, the deploy fails and the pipeline rolls back. The finished Job stays until
+# the next deploy replaces it, so its log can still be read.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "database.name" . }}-setup
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+    app.kubernetes.io/component: setup
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ .Values.setupJob.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.setupJob.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "database.labels" . | nindent 8 }}
+        app.kubernetes.io/component: setup
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "database.podSecurity" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: setup
+          image: {{ include "database.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "/etc/postgres-setup/setup-databases.sh"]
+          env:
+            {{- include "database.clientEnv" . | nindent 12 }}
+            - name: SUPERUSER
+              value: {{ .Values.superuser.name | quote }}
+            - name: SUPERUSER_PASSWORD_KEY
+              value: {{ .Values.superuser.passwordKey | quote }}
+          resources:
+            {{- toYaml .Values.setupJob.resources | nindent 12 }}
+          {{- include "database.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            {{- include "database.clientMounts" . | nindent 12 }}
+      volumes:
+        {{- include "database.clientVolumes" . | nindent 8 }}

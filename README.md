@@ -1,8 +1,11 @@
 # database
 
 The database server of **Chance**: one PostgreSQL 18 server in the cluster with one database and one least-privileged
-login role per service (plan DM-01, ADR-029). There is no code here: the repository is a Helm chart around the official
-`postgres` image and the checks that keep it honest.
+login role per service (plan DM-01, ADR-029). A service sees only its own database: its role owns it, and every right
+on it, CONNECT included, is taken from everyone else, so one service's credentials cannot even open another service's
+database (requirement 3). There is no code here: the repository is a Helm chart around the official `postgres` image,
+a Job that creates the roles and databases, an access test and the checks that keep them honest. The local
+equivalent, with the same names, is `infrastructure/local` (its compose file and `postgres/init`).
 
 ## What this repository holds
 
@@ -12,6 +15,9 @@ login role per service (plan DM-01, ADR-029). There is no code here: the reposit
 | [`helm/values.yaml`](helm/values.yaml), [`values-dev.yaml`](helm/values-dev.yaml), [`values-prod.yaml`](helm/values-prod.yaml) | The settings, each with its reason in a comment |
 | [`helm/values.schema.json`](helm/values.schema.json) | Refuses unknown keys, another Service name or port, an image without a digest, and anything but a key name where a password would go |
 | [`helm/templates/statefulset.yaml`](helm/templates/statefulset.yaml), [`services.yaml`](helm/templates/services.yaml) | The server, its client Service `postgres` and its headless Service |
+| [`helm/templates/setup-job.yaml`](helm/templates/setup-job.yaml), [`setup-configmap.yaml`](helm/templates/setup-configmap.yaml), [`helm/files/setup-databases.sh`](helm/files/setup-databases.sh) | The roles and databases, a Helm hook after every install and upgrade |
+| [`helm/templates/tests/access-test.yaml`](helm/templates/tests/access-test.yaml), [`helm/files/check-access.sh`](helm/files/check-access.sh) | The `helm test` that logs in as every role |
+| [`scripts/test-setup.sh`](scripts/test-setup.sh), [`scripts/schema-refusals.sh`](scripts/schema-refusals.sh) | The checks that run locally and in the pipeline ("Checks") |
 | [`.github/`](.github/) | Pipeline (the shared workflow with `build-image: false`, plus the database's own checks) and CODEOWNERS |
 
 ## The values in plain words
@@ -21,16 +27,19 @@ login role per service (plan DM-01, ADR-029). There is no code here: the reposit
 | Service name | `postgres`, port 5432 (the schema refuses anything else) | identity's chart fixes `jdbc:postgresql://postgres:5432/keycloak`; every service's `DATABASE_URL` uses the same host |
 | Pod label | `app.kubernetes.io/name: postgres` | The egress rules of markets, trading and market-data select the database by exactly this label |
 | Replicas | 1 | One small node (ADR-029, ADR-039); a replica would need streaming replication and a second disk |
-| Image | `postgres:18.6-alpine` by the digest of its multi-platform index (`sha256:9ba53c7d...085b`, read 2026-11-11) | The tag of the services' compose files; a tag can move, a digest cannot |
-| Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB, `max_connections` 100 | Small node, small disk; WAL cannot fill the volume during a burst |
+| Image | `postgres:18.6-alpine` by the digest of its multi-platform index (`sha256:9ba53c7d...085b`, read 2026-11-11) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
+| Databases and roles | tenants, payments, audit, markets, trading, market_data, keycloak; each owned by the role of the same name | The names of the local init script; market-data's are `market_data` |
+| Connection limits | 10 per service role, 20 for keycloak, `max_connections` 100 | A bulkhead (DM-01): one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
+| Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB | Small node, small disk; WAL cannot fill the volume during a burst |
 | Memory | request 384 Mi, limit 768 Mi | Below |
 | CPU | request 100m, no limit | As in the service charts: a CPU limit only throttles |
 | Disk | 8 GiB on the cluster's default storage class (AKS: Azure Disk CSI, Standard SSD) | Below; the claim is kept when the release is uninstalled |
 | Authentication | scram-sha-256 for every TCP login (127.0.0.1 included), peer on the local socket | Set by `POSTGRES_INITDB_ARGS` when initdb runs on an empty volume |
-| Security | runs as the image's `postgres` user (70), group 70, `fsGroup` 70 (changed only when the volume root differs), read-only root file system, writable mounts only for the data, `/var/run/postgresql` and `/tmp`; no capabilities, no privilege escalation, default seccomp profile, no service account token, no Service environment variables | `fsGroup` on an Azure disk has not run yet (below) |
+| Security | runs as the image's `postgres` user (70), group 70, `fsGroup` 70 (changed only when the volume root differs), read-only root file system, writable mounts only for the data, `/var/run/postgresql` and `/tmp`; no capabilities, no privilege escalation, default seccomp profile, no service account token, no Service environment variables | Run locally with Docker the same way: user 70, read-only root, the same writable mounts ("Checks"). `fsGroup` on an Azure disk has not run yet (below) |
 | Shutdown | `preStop: pg_ctl stop --mode=fast --no-wait`, 60 s grace | The image's stop signal is SIGINT, which postgres already takes as a fast shutdown; the hook is a second guard in case a runtime sends SIGTERM, a "smart" shutdown that would wait for every pooled connection and end in a SIGKILL and crash recovery. A signal during a fast shutdown changes nothing |
 | Pod labels | only the selector labels, `part-of` and `managed-by` on the server's Pod template | `helm.sh/chart` and the version label change with every chart bump; on the Pod they would restart the server for a change that concerns other objects |
 | PodDisruptionBudget | none | Below |
+| `podAnnotations` | accepted, put on the setup Job's Pod only | The shared workflow passes `podAnnotations.checksum/app-env`; the server reads the Secret only at initdb, so a changed password must not restart it |
 
 ### The volume's permissions
 
@@ -48,6 +57,72 @@ nothing, and `minAvailable: 1`, which forbids evicting it, so every node drain a
 database until someone deletes the budget. Neither helps. A node drain stops the database for the restart (about
 10-30 s); the services' readiness checks report it and they reconnect.
 
+## The Secret
+
+The chart never creates a Secret and knows only the names of its keys. The pipeline creates `database-env` from the
+organization secret **`DATABASE_ENV`** (the shared workflow's `app-env`: server-side apply, values masked in the log),
+one `KEY=value` line per key, each value a long random password:
+
+| Key | For |
+|---|---|
+| `POSTGRES_PASSWORD` | The superuser `postgres`: initdb on an empty volume, and the setup Job's login |
+| `TENANTS_DB_PASSWORD`, `PAYMENTS_DB_PASSWORD`, `AUDIT_DB_PASSWORD`, `MARKETS_DB_PASSWORD`, `TRADING_DB_PASSWORD`, `MARKET_DATA_DB_PASSWORD` | Each service's role |
+| `KEYCLOAK_DB_PASSWORD` | The role `keycloak` of identity |
+| a `<NAME>_PASSWORD` per extra role, if any | The extra roles (below) |
+
+A service gets the same password in its own Secret (`<service>-env`), inside its `DATABASE_URL`, so it never sees
+another service's password or this Secret:
+
+```
+DATABASE_URL=postgres://tenants:<the value of TENANTS_DB_PASSWORD>@postgres:5432/tenants
+```
+
+identity gets `KC_DB_USERNAME=keycloak` and `KC_DB_PASSWORD=<the value of KEYCLOAK_DB_PASSWORD>` next to its fixed
+`KC_DB_URL`. Inside a URL, characters like `@`, `:` or `/` would need percent-encoding; random letters and digits
+avoid the question.
+
+## Roles and databases (the setup Job)
+
+After every install and upgrade a hook Job runs [`setup-databases.sh`](helm/files/setup-databases.sh) as the superuser
+against `postgres:5432`. It waits up to 2 minutes for the server, then works through `roles.conf`, which the chart
+renders from `databases` (one line per login role, key names only):
+
+- a missing role is created; every run sets its password from the Secret again, its connection limit and
+  `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`;
+- a missing database is created with the service's role as its owner; every run sets the owner again and revokes all
+  rights on it from PUBLIC, and does the same for the maintenance database `postgres` and for `template1`;
+- an extra role gets `CONNECT` on its service's database and nothing else.
+
+Nothing is ever dropped: a service taken out of the values keeps its role and database until someone drops them by
+hand. Passwords reach psql through the environment (`\getenv`), never as an argument; the session turns statement
+logging off and errors are terse, so no password ends up in a log. The Job stays in the namespace until the next
+deploy so its log can be read; when it fails, the deploy fails and the pipeline rolls back.
+
+### Extra login roles
+
+A service may have more login roles than its owner, for example trading's runtime role that may only `INSERT` and
+`SELECT` on `ledger_events` while the owner runs the migrations (ADR-056):
+
+```yaml
+  - name: trading
+    role: trading
+    ...
+    extraRoles:
+      - name: trading_app
+        passwordKey: TRADING_APP_DB_PASSWORD
+        connectionLimit: 10
+```
+
+The Job creates `trading_app` as a plain login with its password from the Secret and lets it connect to `trading`,
+nothing more. trading's own migrations, run as the owner, grant it the rest (`GRANT USAGE ON SCHEMA ...`,
+`GRANT SELECT, INSERT ON ... ledger_events`, default privileges for new schemas). Put its key into `DATABASE_ENV`
+before the deploy. None are configured today.
+
+### Add a service
+
+Add an entry to `databases` (database, role, key, the label of its Pods, limit), add the key to `DATABASE_ENV` and
+deploy. The access test checks the new role right away.
+
 ## Memory and disk
 
 The node (Standard_DS2_v2, 7 GiB, about 5.3 GiB for Pods) has 1 680 Mi requested by the services and the broker and
@@ -62,6 +137,18 @@ has one, and it is a cluster-wide object (a follow-up if evictions show up).
 **Disk: 8 GiB.** Seven small databases (Keycloak's realm is tens of MB; the ledger, audit log and price history grow
 by kilobytes per trade), WAL capped at 512 MB, room to grow. Azure bills a Standard SSD by size tier, and 8 GiB is one
 of the smallest.
+
+## Rotate a password
+
+- **A service's role:** put the new value into `DATABASE_ENV` and into the service's own Secret (its `DATABASE_URL`),
+  deploy the database (the Job applies the value), then the service. Between the two deploys that service's new
+  connections fail; the open ones keep working.
+- **The superuser:** the Job logs in with the password in the Secret, so the server changes first and the Secret
+  second. `kubectl exec -it -n prod postgres-0 -- psql -U postgres -c '\password postgres'` (peer login on the socket)
+  asks twice for the new value. Keep the `-it`: without a terminal psql reads two empty answers and **removes** the
+  superuser's password, and still exits 0 (tried with the pinned image). Then try the new value over TCP:
+  `kubectl exec -it -n prod postgres-0 -- psql -h 127.0.0.1 -U postgres -c 'SELECT 1'` must ask for it and print 1.
+  Only then put the same value into `DATABASE_ENV` and deploy.
 
 ## Resize the volume
 
@@ -83,8 +170,37 @@ small enough to add without a decision: a CSI `VolumeSnapshot` of `data-postgres
 are billed per GiB used), or a nightly `pg_dumpall` CronJob to Azure Blob Storage (needs a storage account and its
 credential in a Secret). Either needs a restore drill before it counts.
 
+## Deploy
+
+The organization's workflow deploys the chart like a service, with `build-image: false`, as the release `database` in
+the namespace `prod`. Before the first deploy:
+
+1. Create the organization secret `DATABASE_ENV` with every key of "The Secret" and add this repository to the
+   repositories that may read it.
+2. Push `org-github` first (the input `build-image` exists only there), then create the repository `database`.
+3. Deploy the database **before** identity and the services: their migrations need their database.
+4. Give each service's Secret its `DATABASE_URL` with the host `postgres` and its own password; identity gets
+   `KC_DB_USERNAME=keycloak` and `KC_DB_PASSWORD`.
+5. Keep identity's Keycloak pool at 15 or below (`KC_DB_POOL_MAX_SIZE`; Keycloak's default is 100), under the role's
+   limit of 20, so the access test, an admin session and a second Keycloak Pod during a rollout still get a connection.
+
+## Checks
+
+| Check | Command | What it shows |
+|---|---|---|
+| Lint | `helm lint helm --namespace prod --strict` (and with `-f helm/values-dev.yaml`, `-f helm/values-prod.yaml`) | The chart renders with every values file |
+| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-prod.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | Every object is valid for the cluster's version |
+| Schema refusals | `scripts/schema-refusals.sh` | 20 cases: what must be refused is, what the workflow passes is accepted |
+| Setup Job and access test | `scripts/test-setup.sh` | The first run creates 8 roles (with `trading_app` of `scripts/test-values.yaml`) and 7 databases, the second creates and changes nothing; every role reaches its own database and is refused on the 8 others (the other service databases, `postgres`, `template1`); a rotated password is refused until the next run and works after it, and the old one stops working; the fast stop (the preStop command, then the image's SIGINT) exits 0 and the server starts again on its data |
+
+`scripts/test-setup.sh` takes the image, the server's arguments and environment and the preStop command from the
+rendered StatefulSet, and the scripts from the rendered ConfigMap; server and clients run as user 70 on a read-only
+root file system with the chart's writable mounts. The passwords are random per run and deleted with the containers.
+It uses a Docker volume, so `fsGroup` and the first mount of an Azure disk are not covered ("The volume's
+permissions"). The pipeline runs all four on every pull request.
+
 ## Update the image
 
 Take the new tag the services' compose files use, read its index digest (`docker buildx imagetools inspect
-postgres:<tag>`), set `image.tag` and `image.digest` and bump the chart version. A new major version needs
-`pg_upgrade` or a dump and restore: never just a new tag.
+postgres:<tag>`), set `image.tag` and `image.digest`, bump the chart version and run `scripts/test-setup.sh`. A new
+major version needs `pg_upgrade` or a dump and restore: never just a new tag.
