@@ -4,8 +4,8 @@ The database server of **Chance**: one PostgreSQL 18 server in the cluster with 
 login role per service (plan DM-01, ADR-029). A service sees only its own database: its role owns it, and every right
 on it, CONNECT included, is taken from everyone else, so one service's credentials cannot even open another service's
 database (requirement 3). There is no code here: the repository is a Helm chart around the official `postgres` image,
-a Job that creates the roles and databases, an access test and the checks that keep them honest. The local
-equivalent, with the same names, is `infrastructure/local` (its compose file and `postgres/init`).
+a Job that creates the roles and databases, a NetworkPolicy, an access test and the checks that keep them honest. The
+local equivalent, with the same names, is `infrastructure/local` (its compose file and `postgres/init`).
 
 ## What this repository holds
 
@@ -16,9 +16,19 @@ equivalent, with the same names, is `infrastructure/local` (its compose file and
 | [`helm/values.schema.json`](helm/values.schema.json) | Refuses unknown keys, another Service name or port, an image without a digest, and anything but a key name where a password would go |
 | [`helm/templates/statefulset.yaml`](helm/templates/statefulset.yaml), [`services.yaml`](helm/templates/services.yaml) | The server, its client Service `postgres` and its headless Service |
 | [`helm/templates/setup-job.yaml`](helm/templates/setup-job.yaml), [`setup-configmap.yaml`](helm/templates/setup-configmap.yaml), [`helm/files/setup-databases.sh`](helm/files/setup-databases.sh) | The roles and databases, a Helm hook after every install and upgrade |
+| [`helm/templates/networkpolicy.yaml`](helm/templates/networkpolicy.yaml) | Who may connect (on in prod) |
 | [`helm/templates/tests/access-test.yaml`](helm/templates/tests/access-test.yaml), [`helm/files/check-access.sh`](helm/files/check-access.sh) | The `helm test` that logs in as every role |
 | [`scripts/test-setup.sh`](scripts/test-setup.sh), [`scripts/schema-refusals.sh`](scripts/schema-refusals.sh) | The checks that run locally and in the pipeline ("Checks") |
 | [`.github/`](.github/) | Pipeline (the shared workflow with `build-image: false`, plus the database's own checks) and CODEOWNERS |
+
+## What the chart deploys
+
+With the prod values `helm template` renders seven objects: the **StatefulSet** `postgres` with one replica and one
+8 GiB PersistentVolumeClaim (`data-postgres-0`); two **Services**, the ClusterIP `postgres` and the headless
+`postgres-headless` the StatefulSet needs; the ConfigMap `postgres-setup` (both scripts and the list of roles, no
+passwords); the setup **Job**, a hook; the **NetworkPolicy**; and the access-test Pod, which only `helm test` creates.
+The dev values render the same without the NetworkPolicy. There is no Secret (the pipeline makes it), no Ingress, no
+LoadBalancer, no NodePort and no exporter sidecar.
 
 ## The values in plain words
 
@@ -39,6 +49,7 @@ equivalent, with the same names, is `infrastructure/local` (its compose file and
 | Shutdown | `preStop: pg_ctl stop --mode=fast --no-wait`, 60 s grace | The image's stop signal is SIGINT, which postgres already takes as a fast shutdown; the hook is a second guard in case a runtime sends SIGTERM, a "smart" shutdown that would wait for every pooled connection and end in a SIGKILL and crash recovery. A signal during a fast shutdown changes nothing |
 | Pod labels | only the selector labels, `part-of` and `managed-by` on the server's Pod template | `helm.sh/chart` and the version label change with every chart bump; on the Pod they would restart the server for a change that concerns other objects |
 | PodDisruptionBudget | none | Below |
+| NetworkPolicy | off by default, **on in the prod values**, as for the broker | Below |
 | `podAnnotations` | accepted, put on the setup Job's Pod only | The shared workflow passes `podAnnotations.checksum/app-env`; the server reads the Secret only at initdb, so a changed password must not restart it |
 
 ### The volume's permissions
@@ -56,6 +67,15 @@ With one replica there are only two budgets: `maxUnavailable: 1`, which lets the
 nothing, and `minAvailable: 1`, which forbids evicting it, so every node drain and AKS upgrade would hang on the
 database until someone deletes the budget. Neither helps. A node drain stops the database for the restart (about
 10-30 s); the services' readiness checks report it and they reconnect.
+
+### The NetworkPolicy
+
+Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of `databases[].app` (tenants, payments,
+audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
+release's setup Job and access test. Nothing from another namespace, nothing from the gateway, nothing from outside. It
+takes a network policy engine to be enforced, and the AKS cluster has none today (`infrastructure/envs/prod/imports.tf`:
+Azure reports "none"), so the rule waits in place until one is switched on ("Follow-ups"). The CONNECT rights isolate
+the services either way.
 
 ## The Secret
 
@@ -189,18 +209,29 @@ the namespace `prod`. Before the first deploy:
 | Check | Command | What it shows |
 |---|---|---|
 | Lint | `helm lint helm --namespace prod --strict` (and with `-f helm/values-dev.yaml`, `-f helm/values-prod.yaml`) | The chart renders with every values file |
-| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-prod.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | Every object is valid for the cluster's version |
-| Schema refusals | `scripts/schema-refusals.sh` | 20 cases: what must be refused is, what the workflow passes is accepted |
+| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 7 objects, all valid for the cluster's version |
+| Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy |
+| Schema refusals | `scripts/schema-refusals.sh` | 21 cases: what must be refused is, what the workflow passes is accepted |
 | Setup Job and access test | `scripts/test-setup.sh` | The first run creates 8 roles (with `trading_app` of `scripts/test-values.yaml`) and 7 databases, the second creates and changes nothing; every role reaches its own database and is refused on the 8 others (the other service databases, `postgres`, `template1`); a rotated password is refused until the next run and works after it, and the old one stops working; the fast stop (the preStop command, then the image's SIGINT) exits 0 and the server starts again on its data |
 
 `scripts/test-setup.sh` takes the image, the server's arguments and environment and the preStop command from the
 rendered StatefulSet, and the scripts from the rendered ConfigMap; server and clients run as user 70 on a read-only
 root file system with the chart's writable mounts. The passwords are random per run and deleted with the containers.
 It uses a Docker volume, so `fsGroup` and the first mount of an Azure disk are not covered ("The volume's
-permissions"). The pipeline runs all four on every pull request.
+permissions"). The pipeline runs every check above on each pull request.
 
 ## Update the image
 
 Take the new tag the services' compose files use, read its index digest (`docker buildx imagetools inspect
 postgres:<tag>`), set `image.tag` and `image.digest`, bump the chart version and run `scripts/test-setup.sh`. A new
 major version needs `pg_upgrade` or a dump and restore: never just a new tag.
+
+## Follow-ups
+
+1. Backups (above).
+2. A network policy engine on the AKS cluster, so the NetworkPolicy is enforced; the broker and the service charts
+   wait for the same.
+3. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.
+4. Azure Database for PostgreSQL (ADR-029: B1ms, 50 connections) would change only the Secrets and the host. The setup
+   script works against it as it is, except that its admin is no superuser, so attributes such as `NOBYPASSRLS` may
+   need another way.

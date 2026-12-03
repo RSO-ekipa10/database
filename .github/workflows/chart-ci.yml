@@ -90,6 +90,8 @@ jobs:
             # Without a test hook "helm test" passes after a deploy without testing anything.
             grep -q -E 'helm\.sh/hook"?:[[:space:]]*"?test' "$file" || die "$values: no helm test hook (templates/tests/)"
           done
+          # Prod admits port 5432 only to the Chance services, the setup Job and the access test.
+          grep -q -E '^kind: NetworkPolicy$' render-prod.yaml || die "prod: no NetworkPolicy rendered"
 
       - name: The values schema refuses what it promises to refuse
         run: scripts/schema-refusals.sh

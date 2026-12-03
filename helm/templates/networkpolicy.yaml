@@ -1,0 +1,41 @@
+{{- if .Values.networkPolicy.enabled }}
+# Who may open a connection to the server: port 5432, and only from
+#   - the Pods of the services that own a database here, by the label app.kubernetes.io/name their charts set
+#     (databases[].app: tenants, payments, audit, markets, trading, market-data, identity);
+#   - this release's setup Job and access test.
+# Nothing from another namespace, from the gateway or from outside. The server opens no connections itself, so the
+# policy limits Ingress only. A cluster without a network policy engine ignores it (README "Follow-ups").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "database.name" . }}
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "database.serverSelectorLabels" . | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  {{- range (.Values.databases | default list) }}
+                  - {{ .app | quote }}
+                  {{- end }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "database.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["setup", "test"]
+      ports:
+        - port: {{ .Values.port }}
+          protocol: TCP
+{{- end }}
