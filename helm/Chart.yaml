@@ -1,0 +1,7 @@
+apiVersion: v2
+name: database
+description: Database server of Chance. One PostgreSQL 18 server (StatefulSet, one volume) that holds the databases of the services.
+type: application
+# Bump the chart version on every change to the chart; appVersion is the PostgreSQL version of the pinned image.
+version: 0.1.0
+appVersion: "18.6"
