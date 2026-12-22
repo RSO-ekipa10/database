@@ -11,6 +11,9 @@ metadata:
   annotations:
     helm.sh/hook: post-install,post-upgrade
     helm.sh/hook-delete-policy: before-hook-creation
+    # The same for Argo CD, which ignores Helm's hooks once a chart has one of its own.
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
 spec:
   backoffLimit: {{ .Values.setupJob.backoffLimit }}
   activeDeadlineSeconds: {{ .Values.setupJob.activeDeadlineSeconds }}

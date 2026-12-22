@@ -18,6 +18,17 @@ secrets_dir=${SECRETS_DIR:-/run/secrets/database}
 : "${PGHOST:?}"
 export PGCONNECT_TIMEOUT=5 PGAPPNAME=database-access-test
 
+# The network rules of a new Pod hold a moment after it starts: its first connection may be refused.
+waited=0
+until pg_isready -q; do
+  if [ "$waited" -ge 30 ]; then
+    echo "no server at $PGHOST:${PGPORT:-5432} after $waited s" >&2
+    exit 1
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+
 failures=0
 fail() {
   echo "FAIL $*"
