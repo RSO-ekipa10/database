@@ -4,7 +4,7 @@
   "description": "Refuses what would break the contract with the services (the Service postgres on port 5432, the superuser name), unknown keys at every level, an image without a digest, and anything but a key name where a password would go: passwords live only in the Secret named by existingSecret. Names used twice and a connection budget over max_connections fail in the template (database.rolesConf in _helpers.tpl), which sees the whole list.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["serviceName", "port", "image", "existingSecret", "superuser", "databases", "config", "resources", "persistence", "terminationGracePeriodSeconds", "setupJob", "test", "networkPolicy", "podAnnotations"],
+  "required": ["serviceName", "port", "image", "existingSecret", "superuser", "databases", "config", "resources", "persistence", "terminationGracePeriodSeconds", "setupJob", "test", "backup", "networkPolicy", "podAnnotations"],
   "definitions": {
     "sqlName": {
       "type": "string",
@@ -142,6 +142,23 @@
       "additionalProperties": false,
       "required": ["resources"],
       "properties": {
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "schedule", "keep", "size", "storageClassName", "resources"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedule": {
+          "type": "string",
+          "pattern": "^([0-9*/,-]+ ){4}[0-9*/,-]+$",
+          "description": "Five cron fields, UTC"
+        },
+        "keep": { "type": "integer", "minimum": 1, "maximum": 30 },
+        "size": { "type": "string", "pattern": "^[0-9]+Gi$" },
+        "storageClassName": { "type": "string" },
         "resources": { "$ref": "#/definitions/resources" }
       }
     },

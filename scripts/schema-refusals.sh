@@ -43,6 +43,10 @@ refuses "another major version" --set-string 'image.tag=17.6-alpine'
 refuses "a CPU limit" --set-string 'resources.limits.cpu=500m'
 refuses "connection limits that leave no room in max_connections" --set-string 'config.max_connections=60'
 refuses "the NetworkPolicy switch as text" --set-string 'networkPolicy.enabled=yes'
+refuses "a backup that keeps nothing" --set 'backup.keep=0'
+refuses "a backup schedule that is no cron line" --set-string 'backup.schedule=every night'
+refuses "an unknown key under backup" --set 'backup.retention=7'
+refuses "a CPU limit on the backup" --set-string 'backup.resources.limits.cpu=100m'
 
 # The list of databases: --set on one item would replace the whole list (Helm does not merge lists), so each case
 # edits a copy of a complete values file.

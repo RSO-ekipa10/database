@@ -1,0 +1,21 @@
+{{- if .Values.backup.enabled }}
+# The dumps, on a disk of their own: a full or broken data disk does not take them along. Kept when the release is
+# uninstalled, like the data.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "database.name" . }}-backup
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.backup.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.backup.size }}
+{{- end }}

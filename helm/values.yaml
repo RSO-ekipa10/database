@@ -143,8 +143,26 @@ test:
     limits:
       memory: 64Mi
 
+# The nightly dump of the whole server (README "Backups"). Off by default: only prod has data worth keeping, and the
+# claim is one more disk to pay for.
+backup:
+  enabled: false
+  # UTC: 03:30 or 04:30 at home, when nobody trades.
+  schedule: "30 2 * * *"
+  # The newest ones that stay.
+  keep: 7
+  # A dump is a fraction of the data, compressed; Azure bills the smallest Standard SSD (4 GiB) for it anyway.
+  size: 2Gi
+  storageClassName: ""
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
 # Off by default, as in the other charts; values-prod.yaml switches it on. When on, port 5432 admits only the Pods
-# named by databases[].app and this release's setup Job and access test.
+# named by databases[].app and this release's setup Job, backup and access test.
 networkPolicy:
   enabled: false
 

@@ -2,7 +2,7 @@
 # Who may open a connection to the server: port 5432, and only from
 #   - the Pods of the services that own a database here, by the label app.kubernetes.io/name their charts set
 #     (databases[].app: tenants, payments, audit, markets, trading, market-data, identity);
-#   - this release's setup Job and access test.
+#   - this release's setup Job, access test and backup.
 # Nothing from another namespace, from the gateway or from outside. The server opens no connections itself, so the
 # policy limits Ingress only. A cluster without a network policy engine ignores it (README "Follow-ups").
 apiVersion: networking.k8s.io/v1
@@ -34,7 +34,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: ["setup", "test"]
+                values: ["setup", "test", "backup"]
       ports:
         - port: {{ .Values.port }}
           protocol: TCP

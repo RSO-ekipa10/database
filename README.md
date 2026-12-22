@@ -18,16 +18,18 @@ local equivalent, with the same names, is `infrastructure/local` (its compose fi
 | [`helm/templates/setup-job.yaml`](helm/templates/setup-job.yaml), [`setup-configmap.yaml`](helm/templates/setup-configmap.yaml), [`helm/files/setup-databases.sh`](helm/files/setup-databases.sh) | The roles and databases, a Helm hook after every install and upgrade |
 | [`helm/templates/networkpolicy.yaml`](helm/templates/networkpolicy.yaml) | Who may connect (on in prod) |
 | [`helm/templates/tests/access-test.yaml`](helm/templates/tests/access-test.yaml), [`helm/files/check-access.sh`](helm/files/check-access.sh) | The `helm test` that logs in as every role |
-| [`scripts/test-setup.sh`](scripts/test-setup.sh), [`scripts/schema-refusals.sh`](scripts/schema-refusals.sh) | The checks that run locally and in the pipeline ("Checks") |
+| [`helm/templates/backup-cronjob.yaml`](helm/templates/backup-cronjob.yaml), [`backup-pvc.yaml`](helm/templates/backup-pvc.yaml), [`helm/files/backup.sh`](helm/files/backup.sh) | The nightly dump and its disk (on in prod) |
+| [`scripts/test-setup.sh`](scripts/test-setup.sh), [`scripts/test-backup.sh`](scripts/test-backup.sh), [`scripts/schema-refusals.sh`](scripts/schema-refusals.sh) | The checks that run locally and in the pipeline ("Checks") |
 | [`.github/`](.github/) | Pipeline (the shared workflow with `build-image: false`, plus the database's own checks) and CODEOWNERS |
 
 ## What the chart deploys
 
-With the prod values `helm template` renders seven objects: the **StatefulSet** `postgres` with one replica and one
+With the prod values `helm template` renders nine objects: the **StatefulSet** `postgres` with one replica and one
 8 GiB PersistentVolumeClaim (`data-postgres-0`); two **Services**, the ClusterIP `postgres` and the headless
-`postgres-headless` the StatefulSet needs; the ConfigMap `postgres-setup` (both scripts and the list of roles, no
-passwords); the setup **Job**, a hook; the **NetworkPolicy**; and the access-test Pod, which only `helm test` creates.
-The dev values render the same without the NetworkPolicy. There is no Secret (the pipeline makes it), no Ingress, no
+`postgres-headless` the StatefulSet needs; the ConfigMap `postgres-setup` (the scripts and the list of roles, no
+passwords); the setup **Job**, a hook; the backup's **CronJob** and its 2 GiB claim; the **NetworkPolicy**; and the
+access-test Pod, which only `helm test` creates. The dev values render the same without the NetworkPolicy and the
+backup. There is no Secret (the pipeline makes it), no Ingress, no
 LoadBalancer, no NodePort and no exporter sidecar.
 
 ## The values in plain words
@@ -72,7 +74,7 @@ database until someone deletes the budget. Neither helps. A node drain stops the
 
 Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of `databases[].app` (tenants, payments,
 audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
-release's setup Job and access test. Nothing from another namespace, nothing from the gateway, nothing from outside. It
+release's setup Job, access test and backup. Nothing from another namespace, nothing from the gateway, nothing from outside. It
 takes a network policy engine to be enforced, and the AKS cluster has none today (`infrastructure/envs/prod/imports.tf`:
 Azure reports "none"), so the rule waits in place until one is switched on ("Follow-ups"). The CONNECT rights isolate
 the services either way.
@@ -183,12 +185,30 @@ allows expansion):
 
 A disk can grow, never shrink.
 
-## Backups (follow-up)
+## Backups
 
-Not built yet. The data lives on one Azure disk; losing it loses every service's data. The cheapest next steps, none
-small enough to add without a decision: a CSI `VolumeSnapshot` of `data-postgres-0` on a schedule (Azure snapshots
-are billed per GiB used), or a nightly `pg_dumpall` CronJob to Azure Blob Storage (needs a storage account and its
-credential in a Secret). Either needs a restore drill before it counts.
+Every night at 02:30 UTC the CronJob `postgres-backup` writes the whole server, roles included, into one compressed
+file on a disk of its own (claim `postgres-backup`): `chance-<UTC time>.sql.gz`, the newest seven. A dump gets that
+name only once it is complete, and old ones go only after a new one is there. The files hold everybody's data and the
+roles' password hashes, so only the backup's Pod mounts the claim.
+
+They protect against a bad migration, a deletion or a broken data disk. They do not protect against losing the
+cluster or the region (a copy in Blob Storage is a follow-up), and up to a day of data is lost with a restore.
+
+A dump now, and what is there:
+
+```bash
+kubectl create job --from=cronjob/postgres-backup postgres-backup-manual -n prod
+kubectl logs -n prod job/postgres-backup-manual     # "wrote chance-... (...)"
+```
+
+### Restore
+
+The whole server, only into an empty one: the superuser is there already, so its line is left out.
+
+```bash
+gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres
+```
 
 ## Deploy
 
@@ -209,9 +229,10 @@ the namespace `prod`. Before the first deploy:
 | Check | Command | What it shows |
 |---|---|---|
 | Lint | `helm lint helm --namespace prod --strict` (and with `-f helm/values-dev.yaml`, `-f helm/values-prod.yaml`) | The chart renders with every values file |
-| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 7 objects, all valid for the cluster's version |
-| Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy |
-| Schema refusals | `scripts/schema-refusals.sh` | 21 cases: what must be refused is, what the workflow passes is accepted |
+| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 9 objects, all valid for the cluster's version |
+| Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy and the backup with a claim that outlives the release, dev no backup |
+| Schema refusals | `scripts/schema-refusals.sh` | 25 cases: what must be refused is, what the workflow passes is accepted |
+| Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; the whole dump restores into an empty server |
 | Setup Job and access test | `scripts/test-setup.sh` | The first run creates 8 roles (with `trading_app` of `scripts/test-values.yaml`) and 7 databases, the second creates and changes nothing; every role reaches its own database and is refused on the 8 others (the other service databases, `postgres`, `template1`); a rotated password is refused until the next run and works after it, and the old one stops working; the fast stop (the preStop command, then the image's SIGINT) exits 0 and the server starts again on its data |
 
 `scripts/test-setup.sh` takes the image, the server's arguments and environment and the preStop command from the
@@ -228,7 +249,7 @@ major version needs `pg_upgrade` or a dump and restore: never just a new tag.
 
 ## Follow-ups
 
-1. Backups (above).
+1. A copy of the dumps outside the cluster (Blob Storage), and the first restore drill in the cluster.
 2. A network policy engine on the AKS cluster, so the NetworkPolicy is enforced; the broker and the service charts
    wait for the same.
 3. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.

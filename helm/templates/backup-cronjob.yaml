@@ -1,0 +1,62 @@
+{{- if .Values.backup.enabled }}
+# Dumps the whole server every night onto the claim of backup-pvc.yaml (files/backup.sh). The time is UTC, or the
+# change to summer time would skip or double a night. Never two at once, and a night missed because the cluster was
+# stopped is made up for within an hour of its time or left out.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "database.name" . }}-backup
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "database.labels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            {{- include "database.labels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          {{- include "database.podSecurity" . | nindent 10 }}
+          restartPolicy: Never
+          containers:
+            - name: backup
+              image: {{ include "database.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["sh", "/etc/postgres-setup/backup.sh"]
+              env:
+                {{- include "database.clientEnv" . | nindent 16 }}
+                - name: SUPERUSER
+                  value: {{ .Values.superuser.name | quote }}
+                - name: SUPERUSER_PASSWORD_KEY
+                  value: {{ .Values.superuser.passwordKey | quote }}
+                - name: BACKUP_DIR
+                  value: /backup
+                - name: KEEP
+                  value: {{ .Values.backup.keep | quote }}
+              resources:
+                {{- toYaml .Values.backup.resources | nindent 16 }}
+              {{- include "database.containerSecurity" . | nindent 14 }}
+              volumeMounts:
+                {{- include "database.clientMounts" . | nindent 16 }}
+                - name: backup
+                  mountPath: /backup
+          volumes:
+            {{- include "database.clientVolumes" . | nindent 12 }}
+            - name: backup
+              persistentVolumeClaim:
+                claimName: {{ include "database.name" . }}-backup
+{{- end }}
