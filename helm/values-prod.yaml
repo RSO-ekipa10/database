@@ -3,3 +3,7 @@
 # enforced, and the AKS cluster has none yet (README "Follow-ups").
 networkPolicy:
   enabled: true
+
+# One more small disk, a few tens of cents a month.
+backup:
+  enabled: true

@@ -18,16 +18,19 @@ local equivalent, with the same names, is `infrastructure/local` (its compose fi
 | [`helm/templates/setup-job.yaml`](helm/templates/setup-job.yaml), [`setup-configmap.yaml`](helm/templates/setup-configmap.yaml), [`helm/files/setup-databases.sh`](helm/files/setup-databases.sh) | The roles and databases, a Helm hook after every install and upgrade |
 | [`helm/templates/networkpolicy.yaml`](helm/templates/networkpolicy.yaml) | Who may connect (on in prod) |
 | [`helm/templates/tests/access-test.yaml`](helm/templates/tests/access-test.yaml), [`helm/files/check-access.sh`](helm/files/check-access.sh) | The `helm test` that logs in as every role |
-| [`scripts/test-setup.sh`](scripts/test-setup.sh), [`scripts/schema-refusals.sh`](scripts/schema-refusals.sh) | The checks that run locally and in the pipeline ("Checks") |
+| [`helm/templates/backup-cronjob.yaml`](helm/templates/backup-cronjob.yaml), [`backup-pvc.yaml`](helm/templates/backup-pvc.yaml), [`helm/files/backup.sh`](helm/files/backup.sh) | The nightly dump and its disk (on in prod) |
+| [`helm/files/restore-database.sh`](helm/files/restore-database.sh), [`helm/files/tenant.sh`](helm/files/tenant.sh) | One database out of a dump, and one organization restored or removed ("Backups", "One organization") |
+| [`scripts/test-setup.sh`](scripts/test-setup.sh), [`scripts/test-backup.sh`](scripts/test-backup.sh), [`scripts/schema-refusals.sh`](scripts/schema-refusals.sh) | The checks that run locally and in the pipeline ("Checks") |
 | [`.github/`](.github/) | Pipeline (the shared workflow with `build-image: false`, plus the database's own checks) and CODEOWNERS |
 
 ## What the chart deploys
 
-With the prod values `helm template` renders seven objects: the **StatefulSet** `postgres` with one replica and one
+With the prod values `helm template` renders nine objects: the **StatefulSet** `postgres` with one replica and one
 8 GiB PersistentVolumeClaim (`data-postgres-0`); two **Services**, the ClusterIP `postgres` and the headless
-`postgres-headless` the StatefulSet needs; the ConfigMap `postgres-setup` (both scripts and the list of roles, no
-passwords); the setup **Job**, a hook; the **NetworkPolicy**; and the access-test Pod, which only `helm test` creates.
-The dev values render the same without the NetworkPolicy. There is no Secret (the pipeline makes it), no Ingress, no
+`postgres-headless` the StatefulSet needs; the ConfigMap `postgres-setup` (the scripts and the list of roles, no
+passwords); the setup **Job**, a hook; the backup's **CronJob** and its 2 GiB claim; the **NetworkPolicy**; and the
+access-test Pod, which only `helm test` creates. The dev values render the same without the NetworkPolicy and the
+backup. There is no Secret (the pipeline makes it), no Ingress, no
 LoadBalancer, no NodePort and no exporter sidecar.
 
 ## The values in plain words
@@ -72,7 +75,7 @@ database until someone deletes the budget. Neither helps. A node drain stops the
 
 Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of `databases[].app` (tenants, payments,
 audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
-release's setup Job and access test. Nothing from another namespace, nothing from the gateway, nothing from outside. It
+release's setup Job, access test and backup. Nothing from another namespace, nothing from the gateway, nothing from outside. It
 takes a network policy engine to be enforced, and the AKS cluster has none today (`infrastructure/envs/prod/imports.tf`:
 Azure reports "none"), so the rule waits in place until one is switched on ("Follow-ups"). The CONNECT rights isolate
 the services either way.
@@ -183,12 +186,123 @@ allows expansion):
 
 A disk can grow, never shrink.
 
-## Backups (follow-up)
+## Backups
 
-Not built yet. The data lives on one Azure disk; losing it loses every service's data. The cheapest next steps, none
-small enough to add without a decision: a CSI `VolumeSnapshot` of `data-postgres-0` on a schedule (Azure snapshots
-are billed per GiB used), or a nightly `pg_dumpall` CronJob to Azure Blob Storage (needs a storage account and its
-credential in a Secret). Either needs a restore drill before it counts.
+Every night at 02:30 UTC the CronJob `postgres-backup` writes the whole server, roles included, into one compressed
+file on a disk of its own (claim `postgres-backup`): `chance-<UTC time>.sql.gz`, the newest seven. A dump gets that
+name only once it is complete, and old ones go only after a new one is there. The files hold everybody's data and the
+roles' password hashes, so only the backup's Pod and a restore Pod ever mount the claim.
+
+They protect against a bad migration, a deletion or a broken data disk. They do not protect against losing the
+cluster or the region (a copy in Blob Storage is a follow-up), and up to a day of data is lost with a restore.
+
+A dump now, and what is there:
+
+```bash
+kubectl create job --from=cronjob/postgres-backup postgres-backup-manual -n prod
+kubectl logs -n prod job/postgres-backup-manual     # "wrote chance-... (...)"
+```
+
+### Restore
+
+Everything starts from a Pod with the scripts and the dumps. It is no part of the chart; apply it, work in it with
+`kubectl exec -it -n prod postgres-restore -- sh`, delete it. The labels let it through the NetworkPolicy, and the
+settings are the ones the CronJob's Pod has.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: postgres-restore
+  namespace: prod
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/instance: database
+    app.kubernetes.io/component: backup
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext: { runAsNonRoot: true, runAsUser: 70, runAsGroup: 70, fsGroup: 70, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: restore
+      image: postgres:18.6-alpine@sha256:<the digest in values.yaml>
+      command: ["sleep", "7200"]
+      env:
+        - { name: PGHOST, value: postgres }
+        - { name: SUPERUSER, value: postgres }
+        - { name: SUPERUSER_PASSWORD_KEY, value: POSTGRES_PASSWORD }
+        - { name: HOME, value: /tmp }
+      resources: { requests: { cpu: 10m, memory: 32Mi }, limits: { memory: 256Mi } }
+      securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+      volumeMounts:
+        - { name: setup, mountPath: /etc/postgres-setup, readOnly: true }
+        - { name: secrets, mountPath: /run/secrets/database, readOnly: true }
+        - { name: backup, mountPath: /backup, readOnly: true }
+        - { name: tmp, mountPath: /tmp }
+  volumes:
+    - { name: setup, configMap: { name: postgres-setup } }
+    - { name: secrets, secret: { secretName: database-env, defaultMode: 0440 } }
+    - { name: backup, persistentVolumeClaim: { claimName: postgres-backup } }
+    - { name: tmp, emptyDir: {} }
+```
+
+**One database.** `sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz payments` puts it into the
+new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`). To put it in
+place of the live one, scale the service to zero, `ALTER DATABASE payments RENAME TO payments_old`, then
+`ALTER DATABASE restore_check RENAME TO payments` and `ALTER DATABASE payments OWNER TO payments`, and deploy the
+database once more: the setup Job sets the rights. Drop `payments_old` when all is well.
+
+**The whole server**, only into an empty one: the superuser is there already, so its line is left out.
+
+```bash
+gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres
+```
+
+The services keep events and their effects apart: a database from last night does not know what the others did since.
+Restore all of them from the same dump, unless only one lost its data.
+
+| Restore drill | Where | What was compared | Took |
+|---|---|---|---|
+| 2026-12-22 | `scripts/test-backup.sh`, two servers in Docker | rows, owners and rights of one database, one organization and the whole server | seconds, with a few thousand rows |
+
+The first one in the cluster follows after the first deploy.
+
+## One organization
+
+The services keep an organization (a tenant) in a schema of its own, `tenant_<id without dashes>`, and in the rows of
+their shared tables that have a `tenant_id`. [`tenant.sh`](helm/files/tenant.sh) works with exactly those, in one
+transaction per database, and leaves everybody else's data alone. Both commands run in the restore Pod.
+
+**Restore it** as it was in a dump, for example after somebody deleted its data by mistake. For each service that lost
+something:
+
+```bash
+sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz payments
+sh /etc/postgres-setup/tenant.sh restore <tenant id> payments
+psql -U postgres -c 'DROP DATABASE restore_check'
+```
+
+Whatever the organization did in that service since the dump is gone, so take all services back to the same dump when
+credits are involved, or the ledger and the payments disagree. Suspend the organization first. After a dump older than
+the last deploy restart the service, which brings the schema up to date. A dump from before a change of a shared table
+does not fit any more; the script then changes nothing and says so.
+
+**Remove it** when an organization leaves:
+
+1. Its admin exports the audit log (the web app, "Export"); the export is theirs.
+2. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
+   Members can still withdraw credits, so wait until they have.
+3. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
+   tables and rows went and when. It refuses an organization that is not suspended. Keep the output: it is the record
+   of the deletion. Its row in `tenants` stays, suspended, so the name is not given out again.
+4. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
+   may belong to others.
+5. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),
+   the dumps after seven nights. Events hold ids, no names or addresses.
+
+Do not reactivate it afterwards: tenants would create its organization in Keycloak again, but the other services make
+a tenant's schema only from the event of its creation.
 
 ## Deploy
 
@@ -209,9 +323,10 @@ the namespace `prod`. Before the first deploy:
 | Check | Command | What it shows |
 |---|---|---|
 | Lint | `helm lint helm --namespace prod --strict` (and with `-f helm/values-dev.yaml`, `-f helm/values-prod.yaml`) | The chart renders with every values file |
-| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 7 objects, all valid for the cluster's version |
-| Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy |
-| Schema refusals | `scripts/schema-refusals.sh` | 21 cases: what must be refused is, what the workflow passes is accepted |
+| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 9 objects, all valid for the cluster's version |
+| Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy and the backup with a claim that outlives the release, dev no backup |
+| Schema refusals | `scripts/schema-refusals.sh` | 25 cases: what must be refused is, what the workflow passes is accepted |
+| Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; one database comes back with its rows and owner; one organization comes back while the others keep what they wrote since, or nothing changes when a part cannot be read; one organization is removed everywhere, only when suspended; the whole dump restores into an empty server |
 | Setup Job and access test | `scripts/test-setup.sh` | The first run creates 8 roles (with `trading_app` of `scripts/test-values.yaml`) and 7 databases, the second creates and changes nothing; every role reaches its own database and is refused on the 8 others (the other service databases, `postgres`, `template1`); a rotated password is refused until the next run and works after it, and the old one stops working; the fast stop (the preStop command, then the image's SIGINT) exits 0 and the server starts again on its data |
 
 `scripts/test-setup.sh` takes the image, the server's arguments and environment and the preStop command from the
@@ -228,7 +343,7 @@ major version needs `pg_upgrade` or a dump and restore: never just a new tag.
 
 ## Follow-ups
 
-1. Backups (above).
+1. A copy of the dumps outside the cluster (Blob Storage), and the first restore drill in the cluster.
 2. A network policy engine on the AKS cluster, so the NetworkPolicy is enforced; the broker and the service charts
    wait for the same.
 3. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.

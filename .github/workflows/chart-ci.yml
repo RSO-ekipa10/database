@@ -90,8 +90,14 @@ jobs:
             # Without a test hook "helm test" passes after a deploy without testing anything.
             grep -q -E 'helm\.sh/hook"?:[[:space:]]*"?test' "$file" || die "$values: no helm test hook (templates/tests/)"
           done
-          # Prod admits port 5432 only to the Chance services, the setup Job and the access test.
+          # Prod admits port 5432 only to the Chance services, the setup Job, the access test and the backup.
           grep -q -E '^kind: NetworkPolicy$' render-prod.yaml || die "prod: no NetworkPolicy rendered"
+          grep -q -F 'values: ["setup", "test", "backup"]' render-prod.yaml || die "prod: the NetworkPolicy shuts the backup out"
+          # Prod is dumped every night, one run at a time, onto a claim that outlives the release; dev is not.
+          grep -q -E '^kind: CronJob$' render-prod.yaml || die "prod: no backup"
+          grep -q -E '^  concurrencyPolicy: Forbid$' render-prod.yaml || die "prod: two backups could run at once"
+          grep -A 12 -E '^kind: PersistentVolumeClaim$' render-prod.yaml | grep -q 'helm.sh/resource-policy: keep' || die "prod: an uninstall would delete the backups"
+          if grep -q -E '^kind: (CronJob|PersistentVolumeClaim)$' render-dev.yaml; then die "dev: a backup nobody needs"; fi
 
       - name: The values schema refuses what it promises to refuse
         run: scripts/schema-refusals.sh
@@ -99,3 +105,6 @@ jobs:
       - name: Setup Job and access test against a throwaway PostgreSQL server
         # Image, arguments and scripts come from the render; PyYAML is on the runner already.
         run: scripts/test-setup.sh
+
+      - name: Backup, restore and one organization against a throwaway PostgreSQL server
+        run: scripts/test-backup.sh
