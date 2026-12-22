@@ -1,4 +1,5 @@
-# The list of login roles and the scripts of the setup Job, the access test and the backup. Key names only: the passwords stay in the Secret.
+# The list of login roles and the scripts of the setup Job, the access test, the backup and the restore. Key names
+# only: the passwords stay in the Secret.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,7 +14,7 @@ data:
     {{- .Files.Get "files/setup-databases.sh" | nindent 4 }}
   check-access.sh: |
     {{- .Files.Get "files/check-access.sh" | nindent 4 }}
-  {{- range $script := list "lib.sh" "backup.sh" }}
+  {{- range $script := list "lib.sh" "backup.sh" "restore-database.sh" "tenant.sh" }}
   {{ $script }}: |
     {{- $.Files.Get (printf "files/%s" $script) | nindent 4 }}
   {{- end }}

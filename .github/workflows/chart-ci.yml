@@ -106,5 +106,5 @@ jobs:
         # Image, arguments and scripts come from the render; PyYAML is on the runner already.
         run: scripts/test-setup.sh
 
-      - name: Backup and restore against a throwaway PostgreSQL server
+      - name: Backup, restore and one organization against a throwaway PostgreSQL server
         run: scripts/test-backup.sh

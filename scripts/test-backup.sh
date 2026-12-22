@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Runs the chart's backup script against a throwaway PostgreSQL in Docker, with the image, the
+# Runs the chart's backup, restore and tenant scripts against a throwaway PostgreSQL in Docker, with the image, the
 # scripts and the environment of the rendered chart, as user 70 on a read-only root file system. It checks that
 #   1. a backup leaves the newest seven complete dumps, and a failing one leaves the old ones alone;
-#   2. the whole dump restores into an empty server.
-# The tables stand in for the services': a registry of tenants and a schema per tenant.
+#   2. one database of a dump comes back next to the live one, with its data and its owner;
+#   3. one tenant comes back into the live database, and what the others wrote since the backup stays;
+#   4. one tenant can be removed from every database, only when suspended, and nothing of the others goes with it;
+#   5. the whole dump restores into an empty server.
+# The tables are the parts the scripts rely on: shared.tenant_registry, a schema per tenant, and tenants' own tables.
 #
 # Needs docker, helm and python3 with PyYAML. CPUS (default 1) caps each container.
 set -euo pipefail
@@ -122,7 +125,57 @@ refused "a backup with a wrong password" "password authentication failed" "$work
 dumps | grep -v '\.part$' | diff "$work/first" - || die "the failing backup changed the good ones"
 echo "after a failing backup the seven are still there"
 
-say "2. the whole dump into an empty server"
+say "2. one database into restore_check"
+refused "a database that no service has" "no database of a service" "$work/secrets" restore-database.sh "/backup/$dump" postgres
+client "$work/secrets" restore-database.sh "/backup/$dump" payments
+same "restored rows" "$(query "$server" restore_check "SELECT count(*), min(note), max(id) FROM $schema_a.entries")" "1000|a1|1000"
+same "restored owner" "$(query "$server" restore_check "SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('shared', '$schema_a')")" payments
+refused "a second restore over the first" "exists already" "$work/secrets" restore-database.sh "/backup/$dump" audit
+
+say "3. one tenant back into the live database"
+query "$server" payments "DELETE FROM $schema_a.entries WHERE id > 10; INSERT INTO $schema_b.entries (note) VALUES ('b2, after the backup')"
+refused "a tenant into another service's database" "holds payments, not audit" "$work/secrets" tenant.sh restore "$a" audit
+refused "a tenant the backup does not know" "does not know the tenant" "$work/secrets" tenant.sh restore 018f3c1e-7a00-7000-8000-0000000000cc payments
+refused "an id that is none" "usage" "$work/secrets" tenant.sh restore "$a'; --" payments
+client "$work/secrets" tenant.sh restore "$a" payments
+same "the tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 1000
+same "the next id" "$(query "$server" payments "SET ROLE payments; INSERT INTO $schema_a.entries (note) VALUES ('goes on') RETURNING id")" 1001
+same "the other tenant's rows" "$(query "$server" payments "SELECT string_agg(note, '; ' ORDER BY id) FROM $schema_b.entries")" "b1; b2, after the backup"
+same "the registry" "$(query "$server" payments "SELECT count(*) FROM shared.tenant_registry")" 2
+# A copy that can be read only in part: the file of a table is gone.
+query "$server" restore_check "CHECKPOINT"
+docker exec "$server" sh -c "rm \"\$PGDATA/$(query "$server" restore_check "SELECT pg_relation_filepath('$schema_a.entries')")\""
+refused "a tenant whose rows cannot be read" "nothing was changed in payments" "$work/secrets" tenant.sh restore "$a" payments
+same "the tenant's rows afterwards" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 1001
+query "$server" postgres "DROP DATABASE restore_check"
+
+say "3b. rows of shared tables, and nothing at all when a part cannot be read"
+client "$work/secrets" restore-database.sh "/backup/$dump" tenants
+query "$server" tenants "DELETE FROM shared.memberships WHERE tenant_id = '$a'; INSERT INTO shared.memberships VALUES ('$b', 'new')"
+client "$work/secrets" tenant.sh restore "$a" tenants
+same "memberships" "$(query "$server" tenants "SELECT string_agg(user_id, ' ' ORDER BY tenant_id, user_id) FROM shared.memberships")" "ana both both new"
+query "$server" restore_check "ALTER TABLE shared.memberships ADD COLUMN later text"
+refused "a backup with another table layout" "nothing was changed in tenants" "$work/secrets" tenant.sh restore "$a" tenants
+same "memberships afterwards" "$(query "$server" tenants "SELECT count(*) FROM shared.memberships")" 4
+query "$server" postgres "DROP DATABASE restore_check"
+
+say "4. remove one tenant everywhere"
+refused "an active tenant" "only a suspended one" "$work/secrets" tenant.sh remove "$a"
+query "$server" tenants "UPDATE shared.tenants SET status = 'suspended' WHERE id = '$a'"
+client "$work/secrets" tenant.sh remove "$a" | tee "$work/removed"
+grep -q '^payments: 1 tables of its schema dropped$' "$work/removed" || die "the record misses the schema of payments"
+grep -q '^tenants: 2 rows of memberships deleted$' "$work/removed" || die "the record misses the memberships"
+for database in payments audit; do
+  same "$database, schemas left" "$(query "$server" "$database" "SELECT string_agg(nspname, ' ') FROM pg_namespace WHERE nspname LIKE 'tenant\_%'")" "$schema_b"
+  same "$database, registry left" "$(query "$server" "$database" "SELECT string_agg(tenant_id::text, ' ') FROM shared.tenant_registry")" "$b"
+done
+same "the other tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_b.entries")" 2
+same "memberships left" "$(query "$server" tenants "SELECT string_agg(user_id, ' ' ORDER BY user_id) FROM shared.memberships")" "both new"
+same "the tenant's own row stays as the record" "$(query "$server" tenants "SELECT status FROM shared.tenants WHERE id = '$a'")" suspended
+client "$work/secrets" tenant.sh remove "$a" > /dev/null
+echo "a second run is harmless"
+
+say "5. the whole dump into an empty server"
 start "$server-empty"
 # The one role an empty server has already.
 docker run --rm --user 70:70 -v "$work/backup:/backup:ro" "$image" gunzip -c "/backup/$dump" | grep -v "^CREATE ROLE $superuser;\$" \
