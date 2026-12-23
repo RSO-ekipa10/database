@@ -40,7 +40,7 @@ LoadBalancer, no NodePort and no exporter sidecar.
 | Service name | `postgres`, port 5432 (the schema refuses anything else) | identity's chart fixes `jdbc:postgresql://postgres:5432/keycloak`; every service's `DATABASE_URL` uses the same host |
 | Pod label | `app.kubernetes.io/name: postgres` | The egress rules of markets, trading and market-data select the database by exactly this label |
 | Replicas | 1 | One small node (ADR-029, ADR-039); a replica would need streaming replication and a second disk |
-| Image | `postgres:18.6-alpine` by the digest of its multi-platform index (`sha256:9ba53c7d...085b`, read 2026-11-11) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
+| Image | `postgres:18.7-alpine` by the digest of its multi-platform index (`sha256:8b91ad9f...1ce5`) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
 | Databases and roles | tenants, payments, audit, markets, trading, market_data, keycloak; each owned by the role of the same name | The names of the local init script; market-data's are `market_data` |
 | Connection limits | 10 per service role, 20 for keycloak, `max_connections` 100 | A bulkhead (DM-01): one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
 | Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB | Small node, small disk; WAL cannot fill the volume during a burst |
@@ -53,7 +53,7 @@ LoadBalancer, no NodePort and no exporter sidecar.
 | Pod labels | only the selector labels, `part-of` and `managed-by` on the server's Pod template | `helm.sh/chart` and the version label change with every chart bump; on the Pod they would restart the server for a change that concerns other objects |
 | PodDisruptionBudget | none | Below |
 | NetworkPolicy | off by default, **on in the prod values**, as for the broker | Below |
-| `podAnnotations` | accepted, put on the setup Job's Pod only | The shared workflow passes `podAnnotations.checksum/app-env`; the server reads the Secret only at initdb, so a changed password must not restart it |
+| `podAnnotations` | accepted, put on the setup Job's Pod only | The server reads the Secret only at initdb, so nothing that changes with a password may restart it |
 
 ### The volume's permissions
 
@@ -76,15 +76,14 @@ database until someone deletes the budget. Neither helps. A node drain stops the
 Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of `databases[].app` (tenants, payments,
 audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
 release's setup Job, access test and backup. Nothing from another namespace, nothing from the gateway, nothing from outside. It
-takes a network policy engine to be enforced, and the AKS cluster has none today (`infrastructure/envs/prod/imports.tf`:
-Azure reports "none"), so the rule waits in place until one is switched on ("Follow-ups"). The CONNECT rights isolate
+takes a network policy engine to be enforced; the AKS cluster gets one (Cilium) before the first deploy. The CONNECT rights isolate
 the services either way.
 
 ## The Secret
 
-The chart never creates a Secret and knows only the names of its keys. The pipeline creates `database-env` from the
-organization secret **`DATABASE_ENV`** (the shared workflow's `app-env`: server-side apply, values masked in the log),
-one `KEY=value` line per key, each value a long random password:
+The chart never creates a Secret and knows only the names of its keys. The workflow `cluster` of the repository
+[`deployments`](https://github.com/RSO-ekipa10/deployments) makes `database-env` from the organization secret
+**`DATABASE_ENV`**, one `KEY=value` line per key, each value a long random password:
 
 | Key | For |
 |---|---|
@@ -119,7 +118,7 @@ renders from `databases` (one line per login role, key names only):
 Nothing is ever dropped: a service taken out of the values keeps its role and database until someone drops them by
 hand. Passwords reach psql through the environment (`\getenv`), never as an argument; the session turns statement
 logging off and errors are terse, so no password ends up in a log. The Job stays in the namespace until the next
-deploy so its log can be read; when it fails, the deploy fails and the pipeline rolls back.
+deploy so its log can be read; when it fails, the deploy fails and the version is taken back.
 
 ### Extra login roles
 
@@ -226,7 +225,7 @@ spec:
   securityContext: { runAsNonRoot: true, runAsUser: 70, runAsGroup: 70, fsGroup: 70, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: restore
-      image: postgres:18.6-alpine@sha256:<the digest in values.yaml>
+      image: postgres:18.7-alpine@sha256:<the digest in values.yaml>
       command: ["sleep", "7200"]
       env:
         - { name: PGHOST, value: postgres }
@@ -306,16 +305,21 @@ a tenant's schema only from the event of its creation.
 
 ## Deploy
 
-The organization's workflow deploys the chart like a service, with `build-image: false`, as the release `database` in
-the namespace `prod`. Before the first deploy:
+A push to `main` releases the commit: the pipeline writes it into the repository
+[`deployments`](https://github.com/RSO-ekipa10/deployments), and Argo CD applies the chart in the namespace `prod`, waits for
+the server, runs the setup Job and then the access test. The hooks stand in the chart twice, for Helm and for Argo CD,
+which ignores Helm's once a chart has one of its own. A version whose Job or test fails is taken back. The disks stay
+whatever happens to a release: `deployments` never deletes what this chart has made.
 
-1. Create the organization secret `DATABASE_ENV` with every key of "The Secret" and add this repository to the
-   repositories that may read it.
-2. Push `org-github` first (the input `build-image` exists only there), then create the repository `database`.
-3. Deploy the database **before** identity and the services: their migrations need their database.
-4. Give each service's Secret its `DATABASE_URL` with the host `postgres` and its own password; identity gets
+The claim of the backups is mounted at night only, so it stays "Pending" until the first backup; that is normal.
+
+Before the first deploy:
+
+1. Create the organization secret `DATABASE_ENV` with every key of "The Secret", visible to `deployments`.
+2. The order does not matter: identity and the services wait for their database.
+3. Give each service's Secret its `DATABASE_URL` with the host `postgres` and its own password; identity gets
    `KC_DB_USERNAME=keycloak` and `KC_DB_PASSWORD`.
-5. Keep identity's Keycloak pool at 15 or below (`KC_DB_POOL_MAX_SIZE`; Keycloak's default is 100), under the role's
+4. Keep identity's Keycloak pool at 15 or below (`KC_DB_POOL_MAX_SIZE`; Keycloak's default is 100), under the role's
    limit of 20, so the access test, an admin session and a second Keycloak Pod during a rollout still get a connection.
 
 ## Checks

@@ -10,6 +10,11 @@ metadata:
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # Argo CD skips Helm's test hooks, so it gets its own: after every sync, behind the setup Job (wave 0), and a failure
+    # fails the sync.
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   {{- include "database.podSecurity" . | nindent 2 }}
   restartPolicy: Never

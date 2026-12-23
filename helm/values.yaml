@@ -9,12 +9,12 @@ serviceName: postgres
 port: 5432
 
 image:
-  # postgres:18.6-alpine, the tag of the services' compose files and of infrastructure/local, pinned by the digest of
-  # its multi-platform index (read from Docker Hub on 2026-11-11). A tag can move, a digest cannot. The setup Job and
+  # postgres:18.7-alpine, the tag of the services' compose files and of infrastructure/local, pinned by the digest of
+  # its multi-platform index (as Docker Hub shows it). A tag can move, a digest cannot. The setup Job and
   # the access test run the same image (it has psql and pg_isready).
   repository: docker.io/library/postgres
-  tag: 18.6-alpine
-  digest: sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
+  tag: 18.7-alpine
+  digest: sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
   pullPolicy: IfNotPresent
 
 # The Secret with every password of this chart. The pipeline creates it as "database-env" from the organization
@@ -166,7 +166,6 @@ backup:
 networkPolicy:
   enabled: false
 
-# The organization's workflow sets podAnnotations.checksum/app-env, a hash of DATABASE_ENV. Only the setup Job's Pod
-# gets it: the server reads the Secret at initdb alone, so a new password must not restart it, and the Job runs on
-# every deploy anyway and applies the new passwords.
+# More annotations for the setup Job's Pod only: the server reads the Secret at initdb alone, so nothing that changes with
+# a password may restart it. The Job runs on every deploy and applies the new passwords.
 podAnnotations: {}
