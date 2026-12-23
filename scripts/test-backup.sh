@@ -89,7 +89,12 @@ SET ROLE $database;
 CREATE SCHEMA shared;
 CREATE TABLE shared.tenant_registry (tenant_id uuid PRIMARY KEY, schema_name text NOT NULL UNIQUE);
 CREATE TABLE shared.outbox (id int PRIMARY KEY, payload jsonb NOT NULL);
+-- Both refer to the registry, one before it in the alphabet and one after it; the last refers to the first.
+CREATE TABLE shared.links (id int PRIMARY KEY, tenant_id uuid NOT NULL REFERENCES shared.tenant_registry);
+CREATE TABLE shared.visits (id int PRIMARY KEY, tenant_id uuid NOT NULL REFERENCES shared.tenant_registry, link_id int NOT NULL REFERENCES shared.links);
 INSERT INTO shared.tenant_registry VALUES ('$a', '$schema_a'), ('$b', '$schema_b');
+INSERT INTO shared.links VALUES (1, '$a'), (2, '$b');
+INSERT INTO shared.visits VALUES (1, '$a', 1), (2, '$b', 2);
 CREATE SCHEMA $schema_a;
 CREATE TABLE $schema_a.entries (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note text NOT NULL);
 INSERT INTO $schema_a.entries (note) SELECT 'a' || n FROM generate_series(1, 1000) n;
@@ -133,7 +138,7 @@ same "restored owner" "$(query "$server" restore_check "SELECT DISTINCT tableown
 refused "a second restore over the first" "exists already" "$work/secrets" restore-database.sh "/backup/$dump" audit
 
 say "3. one tenant back into the live database"
-query "$server" payments "DELETE FROM $schema_a.entries WHERE id > 10; INSERT INTO $schema_b.entries (note) VALUES ('b2, after the backup')"
+query "$server" payments "DELETE FROM shared.visits WHERE tenant_id = '$a'; DELETE FROM $schema_a.entries WHERE id > 10; INSERT INTO $schema_b.entries (note) VALUES ('b2, after the backup')"
 refused "a tenant into another service's database" "holds payments, not audit" "$work/secrets" tenant.sh restore "$a" audit
 refused "a tenant the backup does not know" "does not know the tenant" "$work/secrets" tenant.sh restore 018f3c1e-7a00-7000-8000-0000000000cc payments
 refused "an id that is none" "usage" "$work/secrets" tenant.sh restore "$a'; --" payments
@@ -142,6 +147,7 @@ same "the tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $sche
 same "the next id" "$(query "$server" payments "SET ROLE payments; INSERT INTO $schema_a.entries (note) VALUES ('goes on') RETURNING id")" 1001
 same "the other tenant's rows" "$(query "$server" payments "SELECT string_agg(note, '; ' ORDER BY id) FROM $schema_b.entries")" "b1; b2, after the backup"
 same "the registry" "$(query "$server" payments "SELECT count(*) FROM shared.tenant_registry")" 2
+same "tables that refer to each other" "$(query "$server" payments "SELECT string_agg(id || ' ' || link_id, ', ' ORDER BY id) FROM shared.visits")" "1 1, 2 2"
 # A copy that can be read only in part: the file of a table is gone.
 query "$server" restore_check "CHECKPOINT"
 docker exec "$server" sh -c "rm \"\$PGDATA/$(query "$server" restore_check "SELECT pg_relation_filepath('$schema_a.entries')")\""
@@ -167,6 +173,7 @@ grep -q '^payments: 1 tables of its schema dropped$' "$work/removed" || die "the
 grep -q '^tenants: 2 rows of memberships deleted$' "$work/removed" || die "the record misses the memberships"
 for database in payments audit; do
   same "$database, schemas left" "$(query "$server" "$database" "SELECT string_agg(nspname, ' ') FROM pg_namespace WHERE nspname LIKE 'tenant\_%'")" "$schema_b"
+  same "$database, links and visits left" "$(query "$server" "$database" "SELECT (SELECT string_agg(id::text, ' ') FROM shared.links) || ' ' || (SELECT string_agg(id::text, ' ') FROM shared.visits)")" "2 2"
   same "$database, registry left" "$(query "$server" "$database" "SELECT string_agg(tenant_id::text, ' ') FROM shared.tenant_registry")" "$b"
 done
 same "the other tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_b.entries")" 2
