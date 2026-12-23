@@ -15,11 +15,19 @@ command=${1:-} tenant=${2:-}
 echo "$tenant" | grep -Eqx '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || die "$usage"
 schema=tenant_$(echo "$tenant" | tr -d -)
 
-# The shared tables of a database that name a tenant; none in a database without the schema "shared" (Keycloak's).
+# The shared tables of a database that name a tenant, each behind the ones it refers to, or with "DESC" the other way
+# round: rows go in in the first order and out in the second. None in a database without the schema "shared" (Keycloak's).
 tables_of() {
-  sql -At -d "$1" -c "SELECT quote_ident(c.relname) FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
-    WHERE c.relnamespace = to_regnamespace('shared') AND c.relkind = 'r' AND a.attname = 'tenant_id' AND NOT a.attisdropped
-    ORDER BY 1"
+  sql -At -d "$1" -c "WITH RECURSIVE named AS (
+      SELECT c.oid, quote_ident(c.relname) AS name FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE c.relnamespace = to_regnamespace('shared') AND c.relkind = 'r' AND a.attname = 'tenant_id' AND NOT a.attisdropped
+    ), behind AS (
+      SELECT oid, 0 AS depth FROM named
+      UNION
+      SELECT f.conrelid, depth + 1 FROM behind JOIN pg_constraint f ON f.contype = 'f' AND f.confrelid = behind.oid AND f.conrelid <> f.confrelid
+      WHERE f.conrelid IN (SELECT oid FROM named) AND depth < 50
+    )
+    SELECT name FROM named JOIN behind USING (oid) GROUP BY name ORDER BY max(depth) ${2:-}, name"
 }
 
 restore() {
@@ -39,11 +47,13 @@ restore() {
     echo "SET LOCAL lock_timeout = '10s';"
     echo "SET LOCAL client_min_messages = warning;"
     echo "DROP SCHEMA IF EXISTS $schema CASCADE;"
+    for table in $(tables_of "$scratch" DESC); do
+      echo "DELETE FROM shared.$table WHERE tenant_id = '$tenant';"
+    done
     if [ -n "$(sql -At -d "$scratch" -c "SELECT to_regnamespace('$schema')")" ]; then
       pg_dump -w -d "$scratch" --schema="$schema" || echo "SELECT 1/0; -- the schema could not be read"
     fi
     for table in $tables; do
-      echo "DELETE FROM shared.$table WHERE tenant_id = '$tenant';"
       echo "COPY shared.$table FROM stdin;"
       failed=
       sql -d "$scratch" -c "COPY (SELECT * FROM shared.$table WHERE tenant_id = '$tenant') TO stdout" || failed=1
@@ -58,7 +68,7 @@ remove() {
   status=$(sql -At -d tenants -c "SELECT status FROM shared.tenants WHERE id = '$tenant'")
   [ "$status" = suspended ] || die "the tenant $tenant is ${status:-unknown}: only a suspended one can be removed"
   for database in $(service_databases); do
-    tables=$(tables_of "$database")
+    tables=$(tables_of "$database" DESC)
     [ -n "$tables" ] || continue
     {
       echo "SET LOCAL lock_timeout = '10s';"
