@@ -7,10 +7,10 @@
 #                  helm test hook; job "chart-rules / test": workflow lint, strict chart lint, manifests against the
 #                  Kubernetes schemas, rules of the database, schema refusals, the setup script against a throwaway
 #                  PostgreSQL server
-#   push to main   the same checks, then the Secret database-env from the organization secret DATABASE_ENV, the Helm
-#                  deploy to prod (the setup Job runs as a hook), the access test (helm test) and the rollback when it
-#                  fails; the job "pipeline" starts only when "chart-rules" passed
-#   manual run     redeploy or roll back to the chart of an earlier commit of main (input "sha")
+#   push to main   the same checks, then the commit is released: written into the repository deployments, from where
+#                  Argo CD applies the chart, runs the setup Job and then the access test; the job "pipeline" starts only
+#                  when "chart-rules" passed
+#   manual run     release the chart of an earlier commit of main again (input "sha")
 name: ci-cd
 
 on:
@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Redeploy or roll back to the chart of this full commit SHA of main (empty = newest commit)
+        description: Release the chart of this full commit SHA of main again (empty = newest commit)
         required: false
         default: ""
         type: string
@@ -30,36 +30,33 @@ permissions:
 
 concurrency:
   # Pull requests: a newer push cancels the older run. Pushes to main and manual runs on main share one group and
-  # never cancel a running run (a killed "helm upgrade" leaves the release stuck). A manual run on another branch has
-  # its own group and deploys nothing.
+  # never cancel a running run, so versions are released in the order of the commits. A manual run on another branch
+  # has its own group and releases nothing.
   group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') && github.ref || 'main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pipeline:
     # Job "pipeline" calling the job "test" gives the check "pipeline / test" that the branch ruleset requires.
-    # A push to main deploys only when "chart-rules" passed; a pull request runs both and shows both results; a manual
-    # run has no "chart-rules" (it redeploys a commit that was checked on main already).
+    # A push to main releases only when "chart-rules" passed; a pull request runs both and shows both results; a manual
+    # run has no "chart-rules" (it releases a commit that was checked on main already).
     needs: chart-rules
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.chart-rules.result == 'success') }}
     permissions:
       contents: read
-      id-token: write # OIDC login to Azure in the deploy job
+      id-token: write # not used here, but GitHub refuses the call without it: another job of the shared workflow asks
     # Pin to the commit SHA of a release tag once the services move off main:
     #   uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # <tag>
     uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@main
     with:
       service: database # also the Helm release name and the prefix of the Secret database-env
       build-image: false
-      deploy: false
-      azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
+      release: true # into the repository deployments, from where Argo CD takes it
+      release-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
       sha: ${{ inputs.sha }}
     secrets:
       # Named secrets only, no "inherit". No Docker Hub token: nothing is pushed.
-      azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }} # secrets, so the public logs mask them
-      azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      # KEY=value lines: POSTGRES_PASSWORD and one <SERVICE>_DB_PASSWORD per role (README, "The Secret").
-      app-env: ${{ secrets.DATABASE_ENV }}
+      release-app-key: ${{ secrets.RELEASE_APP_KEY }}
 
   chart-rules:
     # The database's own checks in chart-ci.yml (its job id test gives "chart-rules / test"). A manual run only
