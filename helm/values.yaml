@@ -1,5 +1,4 @@
-# Values of the database chart: one PostgreSQL 18 server for every Chance service that keeps data (plan DM-01,
-# ADR-029). The sizes here are the prod sizes (one small node, README "Memory and disk"); values-prod.yaml switches the
+# Values of the database chart: one PostgreSQL 18 server for every Chance service that keeps data (ADR-029). The sizes here are the prod sizes (one small node, README "Memory and disk"); values-prod.yaml switches the
 # NetworkPolicy on. Each value has its reason next to it; values.schema.json refuses typos, other names for the Service
 # and anything but a key name where a password would go.
 
