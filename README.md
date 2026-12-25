@@ -42,7 +42,7 @@ LoadBalancer, no NodePort and no exporter sidecar.
 | Replicas | 1 | One small node (ADR-029, ADR-039); a replica would need streaming replication and a second disk |
 | Image | `postgres:18.7-alpine` by the digest of its multi-platform index (`sha256:8b91ad9f...1ce5`) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
 | Databases and roles | tenants, payments, audit, markets, trading, market_data, keycloak; each owned by the role of the same name | The names of the local init script; market-data's are `market_data` |
-| Connection limits | 10 per service role, 20 for keycloak, `max_connections` 100 | A bulkhead: one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
+| Connection limits | 10 per service role, 13 for tenants, payments and audit, 20 for keycloak, `max_connections` 100 | A bulkhead: one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update. The three with 13 begin an update with a canary, whose pool of 2 is still open then; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
 | Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB | Small node, small disk; WAL cannot fill the volume during a burst |
 | Memory | request 384 Mi, limit 768 Mi | Below |
 | CPU | request 100m, no limit | As in the service charts: a CPU limit only throttles |
@@ -132,7 +132,7 @@ A service may have more login roles than its owner, for example trading's runtim
     extraRoles:
       - name: trading_app
         passwordKey: TRADING_APP_DB_PASSWORD
-        connectionLimit: 10
+        connectionLimit: 5
 ```
 
 The Job creates `trading_app` as a plain login with its password from the Secret and lets it connect to `trading`,
@@ -152,7 +152,7 @@ The node (Standard_DS2_v2, 7 GiB, about 5.3 GiB for Pods) has 1 680 Mi requested
 few MB per connection; with about 40 open connections (seven pools of up to 5 and Keycloak) it stays near 300-400 MB.
 The request is that working set: under memory pressure the kubelet first evicts the Pods that use more than they asked
 for, and evicting the database would stop every service and Keycloak. It leaves 128 Mi of the 512 Mi for Traefik. The
-**768 Mi** limit covers 80 connections; above it the kernel stops the server and the StatefulSet restarts it with
+**768 Mi** limit covers about 90 connections; above it the kernel stops the server and the StatefulSet restarts it with
 crash recovery. At M1 the real use is measured (ADR-039) and the request moved. No PriorityClass: none of the charts
 has one, and it is a cluster-wide object (a follow-up if evictions show up).
 

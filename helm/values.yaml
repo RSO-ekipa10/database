@@ -35,34 +35,36 @@ superuser:
 #   app              the label app.kubernetes.io/name of the service's Pods (its chart name), for the NetworkPolicy
 #   connectionLimit  the role's CONNECTION LIMIT, a bulkhead: a service whose pool leaks cannot take every connection
 #                    of the server. The services' pools hold 5 (DATABASE_POOL_MAX), so 10 lets two Pods overlap during
-#                    a rolling update. PostgreSQL checks this limit before anything else, so a role at its limit is
+#                    a rolling update. 13 where an update begins with a canary, which is still there then with a pool
+#                    of 2, and the access test needs one. PostgreSQL checks this limit before anything else, so a role at its limit is
 #                    refused on every database, the access test's login included ("too many connections for role"):
 #                    keep one connection free per role. The limits together, plus 5 for the superuser and maintenance,
 #                    must fit into config.max_connections; the render fails otherwise.
 #   extraRoles       more login roles of the same service, e.g. a runtime role apart from the owner that runs the
 #                    migrations (ADR-056). Each may only CONNECT to this database; the service's migrations grant it
-#                    the rest. Each needs name, passwordKey and connectionLimit, e.g.
+#                    the rest. Each needs name, passwordKey and connectionLimit; one that takes the
+#                    service's pool over also takes most of the owner's connections, e.g.
 #                      - name: trading_app
 #                        passwordKey: TRADING_APP_DB_PASSWORD
-#                        connectionLimit: 10
+#                        connectionLimit: 5
 databases:
   - name: tenants
     role: tenants
     passwordKey: TENANTS_DB_PASSWORD
     app: tenants
-    connectionLimit: 10
+    connectionLimit: 13
     extraRoles: []
   - name: payments
     role: payments
     passwordKey: PAYMENTS_DB_PASSWORD
     app: payments
-    connectionLimit: 10
+    connectionLimit: 13
     extraRoles: []
   - name: audit
     role: audit
     passwordKey: AUDIT_DB_PASSWORD
     app: audit
-    connectionLimit: 10
+    connectionLimit: 13
     extraRoles: []
   - name: markets
     role: markets
@@ -91,7 +93,7 @@ databases:
     connectionLimit: 20
     extraRoles: []
 
-# Server settings, passed as "-c name=value". Small on purpose: the limits above use 80 of the 100 connections, the
+# Server settings, passed as "-c name=value". Small on purpose: the limits above use 89 of the 100 connections, the
 # buffer cache is 128 MB, and WAL is capped at 512 MB so a burst of writes cannot fill the small volume.
 config:
   max_connections: "100"
