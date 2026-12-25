@@ -106,7 +106,7 @@ config:
 # Measured at M1 and moved then. No CPU limit, as in the service charts: a CPU limit only throttles.
 resources:
   requests:
-    cpu: 100m
+    cpu: 50m
     memory: 384Mi
   limits:
     memory: 768Mi
