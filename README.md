@@ -291,8 +291,7 @@ Restore all of them from the same dump, unless only one lost its data.
 | Restore drill | Where | What was compared | Took |
 |---|---|---|---|
 | 2026-12-22 | `scripts/test-backup.sh`, two servers in Docker | rows, owners and rights of one database, one organization and the whole server | seconds, with a few thousand rows |
-
-The first one in the cluster follows after the first deploy.
+| 2026-12-26 | AKS: a dump taken by the CronJob's own Job (188 KB), `tenants` restored from it beside the live one | rows of all six tables, equal | 10 s for the dump, 0.9 s for the restore |
 
 ## One organization
 
@@ -374,7 +373,7 @@ major version needs `pg_upgrade` or a dump and restore: never just a new tag.
 
 ## Follow-ups
 
-1. A copy of the dumps outside the cluster (Blob Storage), and the first restore drill in the cluster.
+1. A copy of the dumps outside the cluster (Blob Storage).
 2. A network policy engine on the AKS cluster, so the NetworkPolicy is enforced; the broker and the service charts
    wait for the same.
 3. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.
