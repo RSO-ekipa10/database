@@ -160,6 +160,33 @@ has one, and it is a cluster-wide object (a follow-up if evictions show up).
 by kilobytes per trade), WAL capped at 512 MB, room to grow. Azure bills a Standard SSD by size tier, and 8 GiB is one
 of the smallest.
 
+## Connection budget
+
+How many connections are in use at once follows from Little's law: L = λ × W, the transactions that arrive per second times
+the seconds each of them holds its connection. Measured in AKS on 26 December 2026 over 66 seconds, while eight visitors a
+second looked up a shared market (which asks markets) and the services did what they always do (outbox, events):
+
+| Role | λ, transactions a second | W, ms | L, in use at once | Open | One pool of 5 is full at |
+|---|---|---|---|---|---|
+| markets | 17 | 1.1 | 0.02 | 5 | 4 700 a second |
+| payments | 23 | 1.6 | 0.04 | 2 | 3 000 a second |
+| trading | 11 | 1.0 | 0.01 | 1 | 4 900 a second |
+| tenants | 5 | 1.4 | 0.01 | 1 | 3 500 a second |
+
+audit and Keycloak had two transactions each in that time, too few to say anything; market-data does not run yet. W is what
+PostgreSQL counts for a transaction, waits for the next statement included (`active_time` and `idle_in_transaction_time` in
+`pg_stat_database`, 0.03 to 0.65 ms), plus 1 ms for the way between the Pod and the server, which is an assumption.
+
+- **Load does not fill the pools.** The gateway lets one address make 50 requests a second at each of its two Traefik Pods.
+  At 2.4 transactions a request that is 240 a second in markets, a quarter of one connection. Twenty such clients at once
+  would fill the pool of one Pod, and the node's processor is at its end long before.
+- **A slow database does.** When every transaction takes a second (a lock, a disk that is out of credits), five a second are
+  enough. That is why the services limit how long a statement may take and how long a request waits for a connection.
+- **The limits of the roles** follow from the Pods, not from the load. During an update two Pods of a service run, 2 × 5 = 10.
+  tenants, payments and audit begin with a canary that has a pool of 2, and the access test needs one: 13. A third Pod
+  needs a higher limit or smaller pools first. All limits together are 89, and the 5 that the templates insist on leaving
+  free are for the superuser.
+
 ## Rotate a password
 
 - **A service's role:** put the new value into `DATABASE_ENV` and into the service's own Secret (its `DATABASE_URL`),
@@ -264,8 +291,7 @@ Restore all of them from the same dump, unless only one lost its data.
 | Restore drill | Where | What was compared | Took |
 |---|---|---|---|
 | 2026-12-22 | `scripts/test-backup.sh`, two servers in Docker | rows, owners and rights of one database, one organization and the whole server | seconds, with a few thousand rows |
-
-The first one in the cluster follows after the first deploy.
+| 2026-12-26 | AKS: a dump taken by the CronJob's own Job (188 KB), `tenants` restored from it beside the live one | rows of all six tables, equal | 10 s for the dump, 0.9 s for the restore |
 
 ## One organization
 
@@ -347,7 +373,7 @@ major version needs `pg_upgrade` or a dump and restore: never just a new tag.
 
 ## Follow-ups
 
-1. A copy of the dumps outside the cluster (Blob Storage), and the first restore drill in the cluster.
+1. A copy of the dumps outside the cluster (Blob Storage).
 2. A network policy engine on the AKS cluster, so the NetworkPolicy is enforced; the broker and the service charts
    wait for the same.
 3. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.
