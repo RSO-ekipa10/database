@@ -95,10 +95,17 @@ databases:
 
 # Server settings, passed as "-c name=value". Small on purpose: the limits above use 89 of the 100 connections, the
 # buffer cache is 128 MB, and WAL is capped at 512 MB so a burst of writes cannot fill the small volume.
+#
+# The tcp_ ones end the connection of a client whose node is gone, after a minute: nobody closes it, and by Linux's own
+# times it would keep its locks for two hours. The probes find a quiet client; tcp_user_timeout one that owes the
+# receipt of an answer, since no probes go out then. It also replaces tcp_keepalives_count.
 config:
   max_connections: "100"
   shared_buffers: 128MB
   max_wal_size: 512MB
+  tcp_keepalives_idle: 30s
+  tcp_keepalives_interval: 10s
+  tcp_user_timeout: 60s
 
 # Memory: shared_buffers plus a few MB per open connection, about 300-400 MB with the expected 40 connections. The
 # request is that working set, so under memory pressure the kubelet evicts Pods that use more than they asked for
