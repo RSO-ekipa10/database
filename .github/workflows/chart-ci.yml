@@ -2,8 +2,8 @@
 # service-ci-cd.yml), which ci-cd.yml calls with build-image: false and which also deploys the chart. The shared
 # workflow does not know the database, so this file keeps what only the database needs: workflow lint, strict chart
 # lint, the rendered manifests against the Kubernetes schemas of the cluster's version, the rules of the database, the
-# schema refusals, and the setup Job's script with the access test run twice against a throwaway PostgreSQL server
-# with the chart's image and security settings. Nothing here deploys.
+# schema refusals, the setup Job's script with the access test run twice against a throwaway PostgreSQL server
+# with the chart's image and security settings, and how long a lost client keeps its locks. Nothing here deploys.
 #
 # Called by ci-cd.yml from a job with the id "chart-rules", so the check is "chart-rules / test"; the job id test is
 # part of that name, rename it only together with the branch ruleset.
@@ -105,6 +105,9 @@ jobs:
       - name: Setup Job and access test against a throwaway PostgreSQL server
         # Image, arguments and scripts come from the render; PyYAML is on the runner already.
         run: scripts/test-setup.sh
+
+      - name: A client that is gone does not keep its locks
+        run: scripts/test-lost-client.sh
 
       - name: Backup, restore and one organization against a throwaway PostgreSQL server
         run: scripts/test-backup.sh
