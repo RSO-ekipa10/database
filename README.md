@@ -63,7 +63,7 @@ when the volume root does not match yet: on the first mount of a new, empty Azur
 `lost+found`). initdb then creates PGDATA (`/var/lib/postgresql/18/docker`) with 0700. If the root is changed by hand
 later, the next mount changes every file recursively and makes PGDATA group-writable, which postgres refuses ("data
 directory has invalid permissions"); the image's entrypoint sets PGDATA back to 0700 at every start, before the server
-checks it. This path has only been read from the image, not run on an Azure disk: watch the log of the first start.
+checks it. In AKS the server has run on an Azure disk since 25 December 2026, restarts included.
 
 ### Why no PodDisruptionBudget
 
@@ -77,8 +77,8 @@ database until someone deletes the budget. Neither helps. A node drain stops the
 Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of `databases[].app` (tenants, payments,
 audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
 release's setup Job, access test and backup. Nothing from another namespace, nothing from the gateway, nothing from outside. It
-takes a network policy engine to be enforced; the AKS cluster gets one (Cilium) before the first deploy. The CONNECT rights isolate
-the services either way.
+takes a network policy engine to be enforced; in our AKS cluster that is Cilium. The CONNECT rights isolate the services
+either way.
 
 ## The Secret
 
@@ -174,7 +174,7 @@ second looked up a shared market (which asks markets) and the services did what 
 | trading | 11 | 1.0 | 0.01 | 1 | 4 900 a second |
 | tenants | 5 | 1.4 | 0.01 | 1 | 3 500 a second |
 
-audit and Keycloak had two transactions each in that time, too few to say anything; market-data does not run yet. W is what
+audit and Keycloak had two transactions each in that time, too few to say anything; market-data was not installed yet. W is what
 PostgreSQL counts for a transaction, waits for the next statement included (`active_time` and `idle_in_transaction_time` in
 `pg_stat_database`, 0.03 to 0.65 ms), plus 1 ms for the way between the Pod and the server, which is an assumption.
 
@@ -376,9 +376,7 @@ major version needs `pg_upgrade` or a dump and restore: never just a new tag.
 ## Follow-ups
 
 1. A copy of the dumps outside the cluster (Blob Storage).
-2. A network policy engine on the AKS cluster, so the NetworkPolicy is enforced; the broker and the service charts
-   wait for the same.
-3. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.
-4. Azure Database for PostgreSQL (ADR-029: B1ms, 50 connections) would change only the Secrets and the host. The setup
+2. A metrics exporter for the monitoring namespace (connections per role, database sizes), if the dashboards need one.
+3. Azure Database for PostgreSQL (ADR-029: B1ms, 50 connections) would change only the Secrets and the host. The setup
    script works against it as it is, except that its admin is no superuser, so attributes such as `NOBYPASSRLS` may
    need another way.
