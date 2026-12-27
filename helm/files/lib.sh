@@ -11,6 +11,9 @@ roles_conf=${ROLES_CONF:-/etc/postgres-setup/roles.conf}
 secrets_dir=${SECRETS_DIR:-/run/secrets/database}
 : "${PGHOST:?}" "${SUPERUSER:?}" "${SUPERUSER_PASSWORD_KEY:?}"
 export PGUSER="$SUPERUSER" PGDATABASE=postgres PGCONNECT_TIMEOUT=5
+# tcp_user_timeout also ends a connection whose client does not read for that long. A dump waits here while the other end
+# of its pipe is busy with a large statement.
+export PGOPTIONS="-c tcp_user_timeout=0"
 
 die() {
   echo "$*" >&2

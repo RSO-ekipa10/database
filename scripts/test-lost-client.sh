@@ -5,6 +5,8 @@
 #   quiet      cut from the network while the server waits for its next statement (found by the keepalives);
 #   answered   cut while the server works on its statement, so the answer is never acknowledged (tcp_user_timeout);
 #   alive      as quiet as the first, but still there: it must keep its lock.
+# A fourth, slow, reads rows through helm/files/lib.sh as the maintenance scripts do, and stops reading for longer than
+# tcp_user_timeout, like a restore whose other end is busy. It must get every row.
 #
 # Needs docker, helm and python3 with PyYAML. LIMIT (default 90) is how many seconds a lost lock may last.
 set -euo pipefail
@@ -15,7 +17,7 @@ limit=${LIMIT:-90}
 work=$(mktemp -d)
 
 finish() {
-  docker rm -f "$server" "$server-quiet" "$server-answered" "$server-alive" > /dev/null 2>&1 || true
+  docker rm -f "$server" "$server-quiet" "$server-answered" "$server-alive" "$server-slow" > /dev/null 2>&1 || true
   docker network rm "$server" > /dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -35,6 +37,8 @@ printf '%s\n' "${server_args[@]}" | grep '^tcp_' || echo "no TCP settings: the s
 password=$(head -c 30 /dev/urandom | base64 | tr -d '/+=\n')
 printf 'POSTGRES_USER=postgres\nPOSTGRES_PASSWORD=%s\n' "$password" > "$work/server.env"
 printf 'PGHOST=%s\nPGUSER=postgres\nPGPASSWORD=%s\n' "$server" "$password" > "$work/client.env"
+mkdir "$work/secrets"
+printf '%s' "$password" > "$work/secrets/POSTGRES_PASSWORD"
 
 docker network create "$server" > /dev/null
 docker run -d --name "$server" --network "$server" --env-file "$work/server.env" "$image" "${server_args[@]}" > /dev/null
@@ -53,6 +57,10 @@ locks() { docker exec "$server" psql -X -At -U postgres -c "SELECT coalesce(stri
 hold quiet 1
 hold answered 2 'SELECT pg_sleep(8);'
 hold alive 3
+# 30 MB, more than the buffers on the way take.
+docker run -d --name "$server-slow" --network "$server" -e PGHOST="$server" -e SUPERUSER=postgres -e SUPERUSER_PASSWORD_KEY=POSTGRES_PASSWORD \
+  -v "$work/setup:/etc/postgres-setup:ro" -v "$work/secrets:/run/secrets/database:ro" "$image" sh -c \
+  '. /etc/postgres-setup/lib.sh; sql -c "COPY (SELECT repeat(chr(120), 100) FROM generate_series(1, 300000)) TO stdout" | (sleep 75; wc -l)' > /dev/null
 for _ in $(seq 20); do
   held=$(locks)
   [[ "$held" == "1 2 3" ]] && break
@@ -74,3 +82,8 @@ while [[ -z "$quiet" || -z "$answered" ]]; do
   sleep 1
 done
 echo "the client that is still there keeps its lock"
+
+docker wait "$server-slow" > /dev/null
+rows=$(docker logs "$server-slow" 2>&1 | tail -n 1 | tr -d ' ')
+[[ "$rows" == 300000 ]] || die "the client that stopped reading for 75 s did not get all rows: $(docker logs "$server-slow" 2>&1 | tail -n 3)"
+echo "the client that stopped reading for 75 s got all $rows rows"
