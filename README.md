@@ -279,9 +279,16 @@ spec:
 new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`), and leave psql again.
 Then `sh /etc/postgres-setup/replace-database.sh payments` puts it in the place of the live one, which stays beside it as
 `payments_old`. The service may run on, and it has to: scaled to zero, Argo CD would bring it back within a minute. The
-script lets nobody into either database while it changes the names, about a second, and sets the owner and the rights. The
-service finds the new one by itself; delete its Pods once all the same, since they may remember something that is not true
-any more. Drop `payments_old` when all is well.
+script lets nobody into either database while it changes the names, about a second. Names, owner and rights change together
+or not at all, so after an error or Ctrl-C the service has its database back, and the script can simply run again.
+
+Then delete the Pods of the service. It finds the new database by itself, but only a start brings an older one up to its
+newest migration, and Keycloak keeps its realm in memory: until its restart nobody can log in, although it says that it is
+ready.
+
+`payments_old` has what was written since the backup, and nothing else has. `replace-database.sh payments back` puts it in its
+place again, and the restored one is `restore_check` then. Drop it only when nobody needs it any more. It is closed; to look
+into it first: `ALTER DATABASE payments_old ALLOW_CONNECTIONS true`.
 
 **The whole server.** On a new disk Argo CD's sync makes the roles and empty databases first, with the passwords of the
 Secret, and the services start to fill them. Then replace one after the other, from the same dump:
@@ -293,6 +300,8 @@ for database in tenants payments audit markets trading market_data keycloak; do
 done
 ```
 
+Now delete the Pods of `identity`, and when it is ready those of the services. Before that no login works.
+
 Into an empty server that nobody else reaches, the whole dump goes in at once. The superuser is there already, so its line is
 left out; the passwords are then the ones of the dump.
 
@@ -302,6 +311,9 @@ gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v 
 
 The services keep events and their effects apart: a database from last night does not know what the others did since.
 Restore all of them from the same dump, unless only one lost its data.
+
+After `keycloak`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
+daily check, do so at once. Without them it happens within a day.
 
 | Restore drill | Where | What was compared | Took |
 |---|---|---|---|
