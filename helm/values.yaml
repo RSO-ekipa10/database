@@ -99,6 +99,9 @@ databases:
 # The tcp_ ones end the connection of a client whose node is gone, after a minute: nobody closes it, and by Linux's own
 # times it would keep its locks for two hours. The probes find a quiet client; tcp_user_timeout one that owes the
 # receipt of an answer, since no probes go out then. It also replaces tcp_keepalives_count.
+#
+# temp_file_limit ends a query of one session that sorts more than this on the disk. All databases and the WAL share the
+# disk, and a server whose WAL finds no room ends itself and does not start again.
 config:
   max_connections: "100"
   shared_buffers: 128MB
@@ -106,6 +109,7 @@ config:
   tcp_keepalives_idle: 30s
   tcp_keepalives_interval: 10s
   tcp_user_timeout: 60s
+  temp_file_limit: 512MB
 
 # Memory: shared_buffers plus a few MB per open connection, about 300-400 MB with the expected 40 connections. The
 # request is that working set, so under memory pressure the kubelet evicts Pods that use more than they asked for
@@ -170,7 +174,8 @@ backup:
       memory: 128Mi
 
 # Off by default, as in the other charts; values-prod.yaml switches it on. When on, port 5432 admits only the Pods
-# named by databases[].app and this release's setup Job, backup and access test.
+# named by databases[].app and this release's setup Job, backup and access test. The server itself connects to nothing, and
+# those three only to the server.
 networkPolicy:
   enabled: false
 

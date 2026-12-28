@@ -43,7 +43,7 @@ LoadBalancer, no NodePort and no exporter sidecar.
 | Image | `postgres:18.7-alpine` by the digest of its multi-platform index (`sha256:8b91ad9f...1ce5`) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
 | Databases and roles | tenants, payments, audit, markets, trading, market_data, keycloak; each owned by the role of the same name | The names of the local init script; market-data's are `market_data` |
 | Connection limits | 10 per service role, 13 for tenants, payments and audit, 20 for keycloak, `max_connections` 100 | A bulkhead: one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update. The three with 13 begin an update with a canary, whose pool of 2 is still open then; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
-| Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB | Small node, small disk; WAL cannot fill the volume during a burst |
+| Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB, `temp_file_limit` 512MB | Small node, small disk; neither the WAL of a burst nor the sorting of one large query can fill the volume. A server whose WAL finds no room ends itself, and does not start again before the disk is larger |
 | Lost clients | `tcp_keepalives_idle` 30s, `tcp_keepalives_interval` 10s, `tcp_user_timeout` 60s | When a node goes, nobody closes the connections of its Pods. The server would keep them, and their locks, for as long as Linux does: two hours for a quiet client, about a quarter of an hour for one that owes the receipt of an answer. Now both end after about a minute. The probes alone do not reach the second kind: none go out while an answer waits for its receipt. `tcp_user_timeout` also ends a client that is there but reads nothing for a minute. A restore does that while the other end of its pipe is busy, so the scripts of `helm/files/lib.sh` turn it off for themselves; a dump by hand needs `PGOPTIONS="-c tcp_user_timeout=0"` too |
 | Memory | request 384 Mi, limit 768 Mi | Below |
 | CPU | request 50m, no limit | It used 17m at rest in AKS; the reservations of all Pods together decide whether the cluster needs a second node. As in the service charts there is no limit: it would only throttle |
@@ -78,7 +78,8 @@ Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of
 audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
 release's setup Job, access test and backup. Nothing from another namespace, nothing from the gateway, nothing from outside. It
 takes a network policy engine to be enforced; in our AKS cluster that is Cilium. The CONNECT rights isolate the services
-either way.
+either way. The server may connect to nothing itself, and the three Pods that hold the superuser's password only to the
+server and to DNS (`postgres-clients`).
 
 ## The Secret
 
@@ -275,12 +276,25 @@ spec:
 ```
 
 **One database.** `sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz payments` puts it into the
-new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`). To put it in
-place of the live one, scale the service to zero, `ALTER DATABASE payments RENAME TO payments_old`, then
-`ALTER DATABASE restore_check RENAME TO payments` and `ALTER DATABASE payments OWNER TO payments`, and deploy the
-database once more: the setup Job sets the rights. Drop `payments_old` when all is well.
+new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`), and leave psql again.
+Then `sh /etc/postgres-setup/replace-database.sh payments` puts it in the place of the live one, which stays beside it as
+`payments_old`. The service may run on, and it has to: scaled to zero, Argo CD would bring it back within a minute. The
+script lets nobody into either database while it changes the names, about a second, and sets the owner and the rights. The
+service finds the new one by itself; delete its Pods once all the same, since they may remember something that is not true
+any more. Drop `payments_old` when all is well.
 
-**The whole server**, only into an empty one: the superuser is there already, so its line is left out.
+**The whole server.** On a new disk Argo CD's sync makes the roles and empty databases first, with the passwords of the
+Secret, and the services start to fill them. Then replace one after the other, from the same dump:
+
+```bash
+for database in tenants payments audit markets trading market_data keycloak; do
+  sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz $database || break
+  sh /etc/postgres-setup/replace-database.sh $database || break
+done
+```
+
+Into an empty server that nobody else reaches, the whole dump goes in at once. The superuser is there already, so its line is
+left out; the passwords are then the ones of the dump.
 
 ```bash
 gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres
@@ -292,6 +306,7 @@ Restore all of them from the same dump, unless only one lost its data.
 | Restore drill | Where | What was compared | Took |
 |---|---|---|---|
 | 2026-12-22 | `scripts/test-backup.sh`, two servers in Docker | rows, owners and rights of one database, one organization and the whole server | seconds, with a few thousand rows |
+| 2026-12-28 | `scripts/test-backup.sh`, in Docker | one database put in the place of the live one while its service went on asking; then all seven, one after the other | about a second each |
 | 2026-12-26 | AKS: a dump taken by the CronJob's own Job (188 KB), `tenants` restored from it beside the live one | rows of all six tables, equal | 10 s for the dump, 0.9 s for the restore |
 | 2026-12-28 | AKS: one organization, whose deposit and withdrawal had been deleted from `payments`, taken back from a dump made just before, then removed from all six services | the two rows, equal; the number of rows in the 152 tables of the other organizations, unchanged | 2.2 s for the restore, a second for the removal |
 
@@ -355,10 +370,10 @@ Before the first deploy:
 | Check | Command | What it shows |
 |---|---|---|
 | Lint | `helm lint helm --namespace prod --strict` (and with `-f helm/values-dev.yaml`, `-f helm/values-prod.yaml`) | The chart renders with every values file |
-| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 9 objects, all valid for the cluster's version |
+| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 10 objects, all valid for the cluster's version |
 | Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy and the backup with a claim that outlives the release, dev no backup |
 | Schema refusals | `scripts/schema-refusals.sh` | 25 cases: what must be refused is, what the workflow passes is accepted |
-| Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; one database comes back with its rows and owner; one organization comes back while the others keep what they wrote since, or nothing changes when a part cannot be read; one organization is removed everywhere, only when suspended; the whole dump restores into an empty server |
+| Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; one database comes back with its rows and owner, and takes the place of the live one while its service goes on asking; one organization comes back while the others keep what they wrote since, or nothing changes when a part cannot be read; one organization is removed everywhere, only when suspended; the whole dump restores into an empty server, and database by database into one that the setup Job has prepared |
 | Lost clients | `scripts/test-lost-client.sh` | Two clients that hold a lock are cut from the network: the quiet one's is free after about 60 s, that of the one with an answer on its way after about 70 s, and a third client that is quiet but still there keeps its own. Without the settings all are still held after 77 s. A fourth reads through `lib.sh`, stops for 75 s and still gets all of its 300 000 rows |
 | Setup Job and access test | `scripts/test-setup.sh` | The first run creates 8 roles (with `trading_app` of `scripts/test-values.yaml`) and 7 databases, the second creates and changes nothing; every role reaches its own database and is refused on the 8 others (the other service databases, `postgres`, `template1`); a rotated password is refused until the next run and works after it, and the old one stops working; the fast stop (the preStop command, then the image's SIGINT) exits 0 and the server starts again on its data |
 

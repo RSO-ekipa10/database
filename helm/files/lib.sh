@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# Sourced by backup.sh, restore-database.sh and tenant.sh: a login as the superuser with the password from the
+# Sourced by backup.sh, restore-database.sh, replace-database.sh and tenant.sh: a login as the superuser with the password from the
 # Secret's file (never an argument, never printed), and a psql that stops at the first error.
 #
 # Environment: PGHOST, PGPORT, SUPERUSER, SUPERUSER_PASSWORD_KEY; ROLES_CONF and SECRETS_DIR when not the defaults.
