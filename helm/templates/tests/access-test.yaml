@@ -1,5 +1,5 @@
 # "helm test": every role of roles.conf logs in, reaches its own database and is refused on every other one
-# (files/check-access.sh). The pipeline runs it after each deploy and rolls back when it fails.
+# (files/check-access.sh). Argo CD runs it after every sync; when it fails, the version is taken back.
 apiVersion: v1
 kind: Pod
 metadata:

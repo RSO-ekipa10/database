@@ -16,8 +16,8 @@ image:
   digest: sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
   pullPolicy: IfNotPresent
 
-# The Secret with every password of this chart. The pipeline creates it as "database-env" from the organization
-# secret DATABASE_ENV (README "The Secret"); the chart never creates it and holds only the names of its keys.
+# The Secret with every password of this chart. The workflow "cluster" of the repository deployments makes it from the
+# organization secret DATABASE_ENV (README "The Secret"); the chart never creates it and holds only the names of its keys.
 existingSecret: database-env
 
 # The superuser initdb creates on an empty volume. Its password is read from the Secret only then (initdb) and by the
@@ -114,7 +114,7 @@ config:
 # Memory: shared_buffers plus a few MB per open connection, about 300-400 MB with the expected 40 connections. The
 # request is that working set, so under memory pressure the kubelet evicts Pods that use more than they asked for
 # before the database; the limit is the ceiling before the kernel stops the server (README "Memory and disk").
-# Measured at M1 and moved then. No CPU limit, as in the service charts: a CPU limit only throttles.
+# No CPU limit, as in the service charts: a CPU limit only throttles.
 resources:
   requests:
     cpu: 50m
