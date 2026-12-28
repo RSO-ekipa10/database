@@ -332,9 +332,10 @@ for await (const { config } of streams.list())
 await nc.close();' "$service"
 ```
 
-What the service itself did since the dump stays lost: its trades, or the payments that only it knew. Not after a restore of the
-whole server: there all databases are of the same moment, and the later events would tell each of something that the others
-have forgotten.
+What the service itself did since the dump stays lost: its trades, or the payments that only it knew. A market made since then
+is unknown to `markets`, while trading still holds its stakes, and nobody can resolve it. Copy such rows from `markets_old`
+before you drop it. Do not delete the readers after a restore of the whole server: there all databases are of the same moment,
+and the later events would tell each of something that the others have forgotten.
 
 After `keycloak`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
 daily check, do so at once. Without them it happens within a day.
@@ -370,15 +371,17 @@ does not fit any more; the script then changes nothing and says so.
 
 **Remove it** when an organization leaves:
 
-1. Its admin exports the audit log (the web app, "Export"); the export is theirs.
-2. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
+1. Its admins close and resolve every market, one without a result as `INVALID`: that gives the stakes back. In a
+   suspended organization nobody can, and what is still in a market then would be deleted with it.
+2. An admin exports the audit log (the web app, "Export"); the export is theirs.
+3. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
    Members can still withdraw credits, so wait until they have.
-3. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
+4. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
    tables and rows went and when. It refuses an organization that is not suspended. Keep the output: it is the record
    of the deletion. Its row in `tenants` stays, suspended, so the name is not given out again.
-4. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
+5. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
    may belong to others.
-5. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),
+6. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),
    the dumps after seven nights. Events hold ids, no names or addresses.
 
 Do not reactivate it afterwards: tenants would create its organization in Keycloak again, but the other services make
