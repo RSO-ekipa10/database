@@ -3,8 +3,8 @@
 #   - the Pods of the services that own a database here, by the label app.kubernetes.io/name their charts set
 #     (databases[].app: tenants, payments, audit, markets, trading, market-data, identity);
 #   - this release's setup Job, access test and backup, and a restore Pod with the backup's labels.
-# Nothing from another namespace, from the gateway or from outside. The server opens no connections itself, so the
-# policy limits Ingress only. A cluster without a network policy engine ignores it (README "Follow-ups").
+# Nothing from another namespace, from the gateway or from outside. The server opens no connections itself, so nothing may
+# go out: a superuser could make it run a program. A cluster without a network policy engine ignores all this.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -16,7 +16,7 @@ spec:
   podSelector:
     matchLabels:
       {{- include "database.serverSelectorLabels" . | nindent 6 }}
-  policyTypes: ["Ingress"]
+  policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
         - podSelector:
@@ -37,5 +37,41 @@ spec:
                 values: ["setup", "test", "backup"]
       ports:
         - port: {{ .Values.port }}
+          protocol: TCP
+---
+# The Pods with the superuser's password, a restore Pod included: out only to the server and to DNS, in nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "database.name" . }}-clients
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "database.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: ["setup", "test", "backup"]
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "database.serverSelectorLabels" . | nindent 14 }}
+      ports:
+        - port: {{ .Values.port }}
+          protocol: TCP
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
           protocol: TCP
 {{- end }}

@@ -93,6 +93,7 @@ jobs:
           # Prod admits port 5432 only to the Chance services, the setup Job, the access test and the backup.
           grep -q -E '^kind: NetworkPolicy$' render-prod.yaml || die "prod: no NetworkPolicy rendered"
           grep -q -F 'values: ["setup", "test", "backup"]' render-prod.yaml || die "prod: the NetworkPolicy shuts the backup out"
+          [[ "$(grep -c -F 'policyTypes: ["Ingress", "Egress"]' render-prod.yaml)" == 2 ]] || die "prod: the server or its clients may connect anywhere"
           # Prod is dumped every night, one run at a time, onto a claim that outlives the release; dev is not.
           grep -q -E '^kind: CronJob$' render-prod.yaml || die "prod: no backup"
           grep -q -E '^  concurrencyPolicy: Forbid$' render-prod.yaml || die "prod: two backups could run at once"

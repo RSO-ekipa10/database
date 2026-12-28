@@ -43,7 +43,7 @@ LoadBalancer, no NodePort and no exporter sidecar.
 | Image | `postgres:18.7-alpine` by the digest of its multi-platform index (`sha256:8b91ad9f...1ce5`) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
 | Databases and roles | tenants, payments, audit, markets, trading, market_data, keycloak; each owned by the role of the same name | The names of the local init script; market-data's are `market_data` |
 | Connection limits | 10 per service role, 13 for tenants, payments and audit, 20 for keycloak, `max_connections` 100 | A bulkhead: one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update. The three with 13 begin an update with a canary, whose pool of 2 is still open then; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
-| Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB | Small node, small disk; WAL cannot fill the volume during a burst |
+| Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB, `temp_file_limit` 512MB | Small node, small disk; neither the WAL of a burst nor the sorting of one large query can fill the volume. A server whose WAL finds no room ends itself, and does not start again before the disk is larger |
 | Lost clients | `tcp_keepalives_idle` 30s, `tcp_keepalives_interval` 10s, `tcp_user_timeout` 60s | When a node goes, nobody closes the connections of its Pods. The server would keep them, and their locks, for as long as Linux does: two hours for a quiet client, about a quarter of an hour for one that owes the receipt of an answer. Now both end after about a minute. The probes alone do not reach the second kind: none go out while an answer waits for its receipt. `tcp_user_timeout` also ends a client that is there but reads nothing for a minute. A restore does that while the other end of its pipe is busy, so the scripts of `helm/files/lib.sh` turn it off for themselves; a dump by hand needs `PGOPTIONS="-c tcp_user_timeout=0"` too |
 | Memory | request 384 Mi, limit 768 Mi | Below |
 | CPU | request 50m, no limit | It used 17m at rest in AKS; the reservations of all Pods together decide whether the cluster needs a second node. As in the service charts there is no limit: it would only throttle |
@@ -78,7 +78,8 @@ Port 5432, and only from the Pods whose label `app.kubernetes.io/name` is one of
 audit, markets, trading, market-data, identity: their chart names, which their charts put on their Pods) and from this
 release's setup Job, access test and backup. Nothing from another namespace, nothing from the gateway, nothing from outside. It
 takes a network policy engine to be enforced; in our AKS cluster that is Cilium. The CONNECT rights isolate the services
-either way.
+either way. The server may connect to nothing itself, and the three Pods that hold the superuser's password only to the
+server and to DNS (`postgres-clients`).
 
 ## The Secret
 
@@ -369,7 +370,7 @@ Before the first deploy:
 | Check | Command | What it shows |
 |---|---|---|
 | Lint | `helm lint helm --namespace prod --strict` (and with `-f helm/values-dev.yaml`, `-f helm/values-prod.yaml`) | The chart renders with every values file |
-| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 9 objects, all valid for the cluster's version |
+| Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 10 objects, all valid for the cluster's version |
 | Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy and the backup with a claim that outlives the release, dev no backup |
 | Schema refusals | `scripts/schema-refusals.sh` | 25 cases: what must be refused is, what the workflow passes is accepted |
 | Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; one database comes back with its rows and owner, and takes the place of the live one while its service goes on asking; one organization comes back while the others keep what they wrote since, or nothing changes when a part cannot be read; one organization is removed everywhere, only when suspended; the whole dump restores into an empty server, and database by database into one that the setup Job has prepared |
