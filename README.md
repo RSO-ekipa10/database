@@ -334,8 +334,11 @@ await nc.close();' "$service"
 
 What the service itself did since the dump stays lost: its trades, or the payments that only it knew. A market made since then
 is unknown to `markets`, while trading still holds its stakes, and nobody can resolve it. Copy such rows from `markets_old`
-before you drop it. Do not delete the readers after a restore of the whole server: there all databases are of the same moment,
-and the later events would tell each of something that the others have forgotten.
+before you drop it. Take `market_data` back together with `trading`, from the same dump: trading gives out the numbers of its
+trades since then a second time, and market-data would take the new trades for old ones.
+
+Do not delete the readers after a restore of the whole server: there all databases are of the same moment, and the later events
+would tell each of something that the others have forgotten.
 
 After `keycloak`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
 daily check, do so at once. Without them it happens within a day.
