@@ -24,7 +24,19 @@ rm -f "$BACKUP_DIR"/chance-*.part
 
 name="chance-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
 pg_dumpall -w | gzip > "$BACKUP_DIR/$name.part"
-gzip -t < "$BACKUP_DIR/$name.part"
+# Read once to its end, and every database is in it: pg_dumpall passes over one that lets nobody in at that moment
+# (replace-database.sh), without a word.
+written=$(gunzip -c "$BACKUP_DIR/$name.part" | sed -n 's/^\\connect //p')
+for database in $(service_databases); do
+  case "
+$written
+" in
+    *"
+$database
+"*) ;;
+    *) die "the dump has no database $database" ;;
+  esac
+done
 mv "$BACKUP_DIR/$name.part" "$BACKUP_DIR/$name"
 
 # The names sort by time. Only after the new dump is complete: failing backups must not use up the good ones.

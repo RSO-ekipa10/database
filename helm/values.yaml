@@ -102,6 +102,10 @@ databases:
 #
 # temp_file_limit ends a query of one session that sorts more than this on the disk. All databases and the WAL share the
 # disk, and a server whose WAL finds no room ends itself and does not start again.
+#
+# max_locks_per_transaction makes room for the locks of a restore, which makes the tables of all organizations in one
+# transaction, about 40 locks for each organization in trading. The default of 64 ends it at some 200 of them; this one
+# holds four times as many and takes some 8 MB.
 config:
   max_connections: "100"
   shared_buffers: 128MB
@@ -110,6 +114,7 @@ config:
   tcp_keepalives_interval: 10s
   tcp_user_timeout: 60s
   temp_file_limit: 512MB
+  max_locks_per_transaction: "256"
 
 # Memory: shared_buffers plus a few MB per open connection, about 300-400 MB with the expected 40 connections. The
 # request is that working set, so under memory pressure the kubelet evicts Pods that use more than they asked for

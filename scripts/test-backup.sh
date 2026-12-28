@@ -38,6 +38,7 @@ say "render the chart and take out what the Pods run"
 helm template database "$root/helm" --namespace prod -f "$root/helm/values-prod.yaml" -f "$root/scripts/test-values.yaml" > "$work/render.yaml"
 python3 "$root/scripts/extract_render.py" "$work/render.yaml" "$work"
 image=$(< "$work/image")
+mapfile -t server_args < "$work/server-args"
 superuser=$(sed -n 's/^POSTGRES_USER=//p' "$work/server.env")
 superuser_file=$(sed -n 's/^POSTGRES_PASSWORD_FILE=//p' "$work/server.env")
 mkdir -m 0755 "$work/secrets" "$work/wrong"
@@ -50,7 +51,7 @@ mkdir -m 0777 "$work/backup"
 start() {
   docker run -d --name "$1" --cpus "$cpus" --user 70:70 --read-only \
     --tmpfs /var/run/postgresql:uid=70,gid=70,mode=0775 --tmpfs /tmp:uid=70,gid=70,mode=1777 --tmpfs /var/lib/postgresql:uid=70,gid=70 \
-    -v "$work/secrets:$(dirname "$superuser_file"):ro" --env-file "$work/server.env" "$image" > /dev/null
+    -v "$work/secrets:$(dirname "$superuser_file"):ro" --env-file "$work/server.env" "$image" "${server_args[@]}" > /dev/null
   for _ in $(seq 90); do
     docker exec "$1" pg_isready -q -h 127.0.0.1 && return 0
     sleep 1
@@ -132,6 +133,9 @@ grep -q 'chance-20260108T' "$work/first" || die "the newest of the old dumps is 
 if grep 'chance-20260102T' "$work/first"; then die "an old dump stayed in place of a newer one"; fi
 dump=$(tail -n 1 "$work/first")
 refused "a backup with a wrong password" "password authentication failed" "$work/wrong" backup.sh
+query "$server" postgres "ALTER DATABASE markets ALLOW_CONNECTIONS false"
+refused "a backup while a database lets nobody in" "the dump has no database markets" "$work/secrets" backup.sh
+query "$server" postgres "ALTER DATABASE markets ALLOW_CONNECTIONS true"
 dumps | grep -v '\.part$' | diff "$work/first" - || die "the failing backup changed the good ones"
 echo "after a failing backup the seven are still there"
 
@@ -141,6 +145,19 @@ client "$work/secrets" restore-database.sh "/backup/$dump" payments
 same "restored rows" "$(query "$server" restore_check "SELECT count(*), min(note), max(id) FROM $schema_a.entries")" "1000|a1|1000"
 same "restored owner" "$(query "$server" restore_check "SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('shared', '$schema_a')")" payments
 refused "a second restore over the first" "exists already" "$work/secrets" restore-database.sh "/backup/$dump" audit
+
+# A dump without the database, and one that breaks off in it, are both refused, and nothing takes the live one's place.
+docker run --rm --user 70:70 -v "$work/backup:/backup" "$image" sh -c "
+  gunzip -c '/backup/$dump' | sed 's/^.connect audit\$/\\\\connect another/' | gzip > /backup/without-audit.sql.gz
+  gunzip -c '/backup/$dump' | awk '{ print } /^.connect audit\$/ { inside = 1 } inside && /^COPY/ { print \"half a row\"; exit }' | gzip > /backup/half.sql.gz"
+query "$server" postgres "DROP DATABASE restore_check"
+for kind in without-audit half; do
+  refused "a dump: $kind" "audit could not be read" "$work/secrets" restore-database.sh "/backup/$kind.sql.gz" audit
+  refused "an exchange after it" "holds nothing, not audit" "$work/secrets" replace-database.sh audit
+  query "$server" postgres "DROP DATABASE restore_check"
+done
+docker run --rm --user 70:70 -v "$work/backup:/backup" "$image" rm /backup/without-audit.sql.gz /backup/half.sql.gz
+client "$work/secrets" restore-database.sh "/backup/$dump" payments
 
 say "2b. the restored database in the place of the live one"
 # The service: one session that stays, in the middle of a transaction, and a new one every tenth of a second. The Secret's
