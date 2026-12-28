@@ -1,7 +1,8 @@
 #!/bin/sh
 # The access test ("helm test", templates/tests/access-test.yaml). Every role of roles.conf logs in with its password
 # from the Secret and must
-#   - reach its own database as a plain login (not a superuser, no CREATEDB, no CREATEROLE);
+#   - reach its own database as a plain login (not a superuser, no CREATEDB, no CREATEROLE, and bound by the row-level
+#     security that keeps the tenants apart), with the limit on its connections that the list gives it;
 #   - own that database when it is a service's role ("owner"), or hold nothing on it but CONNECT when it is an extra
 #     role ("connect");
 #   - be refused on every other database of the list, on postgres and on template1 with PostgreSQL's "permission
@@ -51,8 +52,8 @@ while read -r role database grant key limit; do
   PGPASSWORD=$(cat "$secrets_dir/$key")
   export PGPASSWORD
 
-  if ! facts=$(query "$role" "$database" "SELECT r.rolsuper OR r.rolcreatedb OR r.rolcreaterole, pg_get_userbyid(d.datdba),
-      has_database_privilege(d.oid, 'CREATE') OR has_database_privilege(d.oid, 'TEMPORARY')
+  if ! facts=$(query "$role" "$database" "SELECT r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls,
+      pg_get_userbyid(d.datdba), has_database_privilege(d.oid, 'CREATE') OR has_database_privilege(d.oid, 'TEMPORARY'), r.rolconnlimit
       FROM pg_roles r JOIN pg_database d ON d.datname = current_database() WHERE r.rolname = current_user"); then
     case "$facts" in
       *'too many connections for role'*)
@@ -61,10 +62,11 @@ while read -r role database grant key limit; do
     esac
     continue
   fi
-  # elevated, owner of the database, CREATE or TEMPORARY on it
+  # elevated, owner of the database, CREATE or TEMPORARY on it, the limit on its connections
   # shellcheck disable=SC2086 # split on purpose
   set -- $facts
-  [ "$1" = f ] || fail "$role: more than a plain login (superuser, CREATEDB or CREATEROLE)"
+  [ "$1" = f ] || fail "$role: more than a plain login (superuser, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS)"
+  [ "$4" = "$limit" ] || fail "$role: a limit of $4 connections instead of $limit"
   if [ "$grant" = owner ]; then
     [ "$2" = "$role" ] || fail "$role: $database belongs to $2"
   elif [ "$2" = "$role" ] || [ "$3" != f ]; then

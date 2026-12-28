@@ -101,6 +101,14 @@ echo "nothing created, nothing changed"
 say "access test"
 client check-access.sh "$work/secrets"
 
+say "a role that somebody gave more, until the next setup run takes it back"
+docker exec "$server" psql -X -q -U "$superuser" -d postgres -c "ALTER ROLE tenants BYPASSRLS; ALTER ROLE audit CONNECTION LIMIT -1"
+if client check-access.sh "$work/secrets" > "$work/more" 2>&1; then die "the access test passed with a role that sees every tenant's rows"; fi
+grep -E '^FAIL' "$work/more"
+[[ "$(grep -cE '^FAIL (tenants: more than a plain login|audit: a limit of -1 connections)' "$work/more")" == 2 ]] || die "the access test missed one of the two"
+client setup-databases.sh "$work/secrets" > /dev/null
+client check-access.sh "$work/secrets" | tail -n 1
+
 read -r role _ _ key _ < <(awk '$3 == "owner" { print; exit }' "$conf")
 say "rotate the password of $role ($key)"
 cp -a "$work/secrets" "$work/secrets-before"
