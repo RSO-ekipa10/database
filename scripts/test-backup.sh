@@ -259,7 +259,19 @@ query "$server" postgres "DROP DATABASE restore_check"
 say "4. remove one tenant everywhere"
 refused "an active tenant" "only a suspended one" "$work/secrets" tenant.sh remove "$a"
 query "$server" tenants "UPDATE shared.tenants SET status = 'suspended' WHERE id = '$a'"
-client "$work/secrets" tenant.sh remove "$a" | tee "$work/removed"
+# A service that has not read the event yet.
+refused "a tenant that a service still holds for active" "in audit the tenant $a is still active" "$work/secrets" tenant.sh remove "$a"
+query "$server" audit "UPDATE shared.tenant_registry SET status = 'suspended', status_version = 1 WHERE tenant_id = '$a'"
+# Somebody holds a table: the database is changed as a whole or not at all.
+docker exec "$server" psql -X -q -U "$superuser" -d payments -c "BEGIN; LOCK TABLE shared.links IN SHARE MODE; SELECT pg_sleep(16)" > /dev/null &
+holder=$!
+sleep 1
+refused "a removal while a table is held" "payments was not changed" "$work/secrets" tenant.sh remove "$a"
+same "the schema after it" "$(query "$server" payments "SELECT count(*) > 0 FROM $schema_a.entries")" t
+wait "$holder"
+# The second run finishes the first; the record is what both have printed.
+mv "$work/refused" "$work/removed"
+client "$work/secrets" tenant.sh remove "$a" | tee -a "$work/removed"
 grep -q '^payments: 1 tables of its schema dropped$' "$work/removed" || die "the record misses the schema of payments"
 grep -q '^tenants: 2 rows of memberships deleted$' "$work/removed" || die "the record misses the memberships"
 for database in payments audit; do

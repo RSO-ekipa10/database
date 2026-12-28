@@ -87,6 +87,14 @@ restore() {
 remove() {
   status=$(sql -At -d tenants -c "SELECT status FROM shared.tenants WHERE id = '$tenant'")
   [ "$status" = suspended ] || die "the tenant $tenant is ${status:-unknown}: only a suspended one can be removed"
+  # One that has not heard of it yet would make the tenant's schema again when it does.
+  for database in $(service_databases); do
+    with_status=$(status_tables "$database")
+    for table in $with_status; do
+      status=$(sql -At -d "$database" -c "SELECT status FROM shared.$table WHERE tenant_id = '$tenant' AND status <> 'suspended'")
+      [ -z "$status" ] || die "in $database the tenant $tenant is still $status: wait until the service has read the suspension"
+    done
+  done
   for database in $(service_databases); do
     tables=$(tables_of "$database" DESC)
     [ -n "$tables" ] || continue
