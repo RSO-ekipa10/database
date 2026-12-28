@@ -200,7 +200,23 @@ query "$server" payments "UPDATE shared.tenant_registry SET status = 'suspended'
 refused "a tenant into another service's database" "holds payments, not audit" "$work/secrets" tenant.sh restore "$a" audit
 refused "a tenant the backup does not know" "does not know the tenant" "$work/secrets" tenant.sh restore 018f3c1e-7a00-7000-8000-0000000000cc payments
 refused "an id that is none" "usage" "$work/secrets" tenant.sh restore "$a'; --" payments
-client "$work/secrets" tenant.sh restore "$a" payments
+# One question after the other goes wrong, as when the name of the server cannot be looked up for a moment.
+for number in $(seq 30); do
+  cat > "$work/stubs/psql" << STUB
+#!/bin/sh
+n=1
+until mkdir "/tmp/question-\$n" 2> /dev/null; do n=\$((n + 1)); done
+[ "\$n" -ne $number ] || { echo "could not translate host name" >&2; exit 2; }
+exec /usr/local/bin/psql "\$@"
+STUB
+  if STUBS=$work/stubs client "$work/secrets" tenant.sh restore "$a" payments > "$work/ended" 2>&1; then
+    if grep "could not translate" "$work/ended"; then die "a restore whose question $number failed counts as done"; fi
+    break
+  fi
+  same "the tenant after question $number failed" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 10
+done
+[[ $number -gt 5 && $number -lt 30 ]] || die "expected some questions, each of which ends the restore, got $number"
+echo "refused: a restore of which any one of $((number - 1)) questions fails"
 same "the tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 1000
 same "the next id" "$(query "$server" payments "SET ROLE payments; INSERT INTO $schema_a.entries (note) VALUES ('goes on') RETURNING id")" 1001
 same "the other tenant's rows" "$(query "$server" payments "SELECT string_agg(note, '; ' ORDER BY id) FROM $schema_b.entries")" "b1; b2, after the backup"

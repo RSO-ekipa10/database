@@ -32,6 +32,10 @@ sql() {
 service_databases() {
   awk '$3 == "owner" { print $2 }' "$roles_conf"
 }
+# Not a pipe into "grep -q": it leaves at its match, and pipefail then counts the writer it cut off.
+is_service_database() {
+  [ -n "$(awk -v name="$1" '$3 == "owner" && $2 == name' "$roles_conf")" ]
+}
 
 # Where restore-database.sh puts a database of a dump, and tenant.sh takes a tenant from.
 # shellcheck disable=SC2034 # used by the scripts that source this

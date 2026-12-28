@@ -14,7 +14,7 @@ old=${database}_old
 
 exists() { [ -n "$(sql -At -c "SELECT 1 FROM pg_database WHERE datname = '$1'")" ]; }
 
-service_databases | grep -qx "$database" || die "$database is no database of a service"
+is_service_database "$database" || die "$database is no database of a service"
 case ${2:-} in
   '')
     from=$scratch aside=$old comment=NULL
