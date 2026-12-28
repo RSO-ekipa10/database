@@ -293,6 +293,7 @@ Restore all of them from the same dump, unless only one lost its data.
 |---|---|---|---|
 | 2026-12-22 | `scripts/test-backup.sh`, two servers in Docker | rows, owners and rights of one database, one organization and the whole server | seconds, with a few thousand rows |
 | 2026-12-26 | AKS: a dump taken by the CronJob's own Job (188 KB), `tenants` restored from it beside the live one | rows of all six tables, equal | 10 s for the dump, 0.9 s for the restore |
+| 2026-12-28 | AKS: one organization, whose deposit and withdrawal had been deleted from `payments`, taken back from a dump made just before, then removed from all six services | the two rows, equal; the number of rows in the 152 tables of the other organizations, unchanged | 2.2 s for the restore, a second for the removal |
 
 ## One organization
 
