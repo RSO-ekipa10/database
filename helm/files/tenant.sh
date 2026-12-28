@@ -1,7 +1,8 @@
 #!/bin/sh
 # One tenant (an organization), apart from all the others. A service keeps a tenant in the schema tenant_<id without
 # dashes> and in the rows of its shared tables that have a tenant_id.
-#   tenant.sh restore <tenant id> <database>   puts the tenant back as it is in restore_check (restore-database.sh)
+#   tenant.sh restore <tenant id> <database>   puts the tenant back as it is in restore_check (restore-database.sh),
+#                                              but whether it is suspended stays as it is now
 #   tenant.sh remove <tenant id>               deletes the tenant from the database of every service
 # Each database changes in one transaction, or not at all. README.md, "One organization", says what comes before and
 # after. Environment: that of lib.sh.
@@ -30,6 +31,13 @@ tables_of() {
     SELECT name FROM named JOIN behind USING (oid) GROUP BY name ORDER BY max(depth) ${2:-}, name"
 }
 
+# The shared tables that say whether a tenant is suspended. A service learns it from an event that does not come again.
+status_tables() {
+  sql -At -d "$1" -c "SELECT quote_ident(c.relname) FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE c.relnamespace = to_regnamespace('shared') AND c.relkind = 'r' AND a.attname IN ('tenant_id', 'status', 'status_version') AND NOT a.attisdropped
+    GROUP BY c.relname HAVING count(*) = 3 ORDER BY 1"
+}
+
 restore() {
   database=${1:-}
   [ -n "$database" ] || die "$usage"
@@ -41,11 +49,16 @@ restore() {
     known=$known$(sql -At -d "$scratch" -c "SELECT 1 FROM shared.$table WHERE tenant_id = '$tenant' LIMIT 1")
   done
   [ -n "$known" ] || die "the backup of $database does not know the tenant $tenant"
+  with_status=$(status_tables "$database")
 
   # Whatever cannot be read ends the transaction instead of being left out.
   {
     echo "SET LOCAL lock_timeout = '10s';"
     echo "SET LOCAL client_min_messages = warning;"
+    echo "CREATE TEMP TABLE kept (name text, status text, status_version integer);"
+    for table in $with_status; do
+      echo "INSERT INTO pg_temp.kept SELECT '$table', status, status_version FROM shared.$table WHERE tenant_id = '$tenant';"
+    done
     echo "DROP SCHEMA IF EXISTS $schema CASCADE;"
     for table in $(tables_of "$scratch" DESC); do
       echo "DELETE FROM shared.$table WHERE tenant_id = '$tenant';"
@@ -59,6 +72,9 @@ restore() {
       sql -d "$scratch" -c "COPY (SELECT * FROM shared.$table WHERE tenant_id = '$tenant') TO stdout" || failed=1
       echo '\.'
       [ -z "$failed" ] || echo "SELECT 1/0; -- the rows could not be read"
+    done
+    for table in $with_status; do
+      echo "UPDATE shared.$table AS t SET status = k.status, status_version = k.status_version FROM pg_temp.kept k WHERE k.name = '$table' AND t.tenant_id = '$tenant';"
     done
   } | sql -d "$database" --single-transaction > /dev/null || die "nothing was changed in $database"
   echo "$database: $tenant is as it was in the backup"

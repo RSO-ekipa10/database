@@ -338,7 +338,9 @@ psql -U postgres -c 'DROP DATABASE restore_check'
 ```
 
 Whatever the organization did in that service since the dump is gone, so take all services back to the same dump when
-credits are involved, or the ledger and the payments disagree. Suspend the organization first. After a dump older than
+credits are involved, or the ledger and the payments disagree. Suspend the organization first: it stays suspended through
+the restore, whatever the dump says, since a service learns that from an event that does not come a second time. Only where
+the organization was gone altogether does the status of the dump return. After a dump older than
 the last deploy restart the service, which brings the schema up to date. A dump from before a change of a shared table
 does not fit any more; the script then changes nothing and says so.
 
