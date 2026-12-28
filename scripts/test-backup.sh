@@ -58,10 +58,12 @@ start() {
   die "$1 did not get ready"
 }
 # A script of the ConfigMap as the backup's Pod would run it: client <secrets> <script> <argument>...
-client() { # ON names another server than the usual one
-  local secrets=$1 script=$2
+client() { # ON names another server than the usual one, STUBS a folder with programs that come before the real ones
+  local secrets=$1 script=$2 more=()
   shift 2
-  docker run --rm --cpus "$cpus" --user 70:70 --read-only --tmpfs /tmp:uid=70,gid=70,mode=1777 \
+  # With an init, or the script would be process 1, which no signal ends.
+  if [[ -n ${STUBS:-} ]]; then more=(--init -v "$STUBS:/stubs:ro" -e "PATH=/stubs:/usr/local/bin:/usr/bin:/bin"); fi
+  docker run --rm "${more[@]}" --cpus "$cpus" --user 70:70 --read-only --tmpfs /tmp:uid=70,gid=70,mode=1777 \
     --network "container:${ON:-$server}" -v "$work/setup:/etc/postgres-setup:ro" -v "$secrets:/run/secrets/database:ro" -v "$work/backup:/backup" \
     --env-file "$work/backup.env" -e PGHOST=127.0.0.1 -e BACKUP_DIR=/backup "$image" sh "/etc/postgres-setup/$script" "$@"
 }
@@ -145,6 +147,20 @@ key=$(awk '$1 == "payments" { print $4 }' "$work/setup/roles.conf")
 service() { docker exec -e "PGPASSWORD=$(< "$work/secrets/$key")" "$server" psql -X -At -h 127.0.0.1 -U payments -d payments -c "$1"; }
 query "$server" payments "INSERT INTO $schema_a.entries (note) VALUES ('after the backup')"
 refused "another database than the restored one" "holds payments, not audit" "$work/secrets" replace-database.sh audit
+# Ended at the worst moment, with both databases closed: by a signal (Ctrl-C, a lost connection), or by a rename that fails.
+mkdir "$work/stubs"
+for signal in INT HUP TERM none; do
+  cat > "$work/stubs/psql" << STUB
+#!/bin/sh
+case "\$*" in *RENAME*) [ $signal = none ] || kill -$signal "\$PPID"; exit 1 ;; esac
+exec /usr/local/bin/psql "\$@"
+STUB
+  chmod 0755 "$work/stubs/psql"
+  if STUBS=$work/stubs client "$work/secrets" replace-database.sh payments > "$work/ended" 2>&1; then die "a replacement that $signal ended counts as done"; fi
+  same "both databases after $signal" \
+    "$(query "$server" postgres "SELECT string_agg(datname || ' ' || datallowconn, ', ' ORDER BY datname) FROM pg_database WHERE datname ~ '^(payments|restore_check)'")" \
+    "payments true, restore_check true"
+done
 service "BEGIN; SELECT 1; SELECT pg_sleep(120)" > "$work/session" 2>&1 &
 session=$!
 for _ in $(seq 100); do
@@ -165,7 +181,15 @@ same "the one before is still there, closed" "$(query "$server" postgres "SELECT
 refused "a second time" "holds nothing, not payments" "$work/secrets" replace-database.sh payments
 client "$work/secrets" restore-database.sh "/backup/$dump" payments
 refused "while the one before is still there" "payments_old exists already" "$work/secrets" replace-database.sh payments
+refused "a way back while something is restored" "restore_check exists already" "$work/secrets" replace-database.sh payments back
+query "$server" postgres "DROP DATABASE restore_check"
+client "$work/secrets" replace-database.sh payments back
+same "what the service reads after the way back" "$(service "SELECT count(*) FROM $schema_a.entries")" 1001
+refused "a second way back" "no payments_old to go back to" "$work/secrets" replace-database.sh payments back
+client "$work/secrets" replace-database.sh payments
+same "and with the restored one again" "$(service "SELECT count(*) FROM $schema_a.entries")" 1000
 query "$server" postgres "DROP DATABASE payments_old"
+client "$work/secrets" restore-database.sh "/backup/$dump" payments
 
 say "3. one tenant back into the live database"
 query "$server" payments "DELETE FROM shared.visits WHERE tenant_id = '$a'; DELETE FROM $schema_a.entries WHERE id > 10; INSERT INTO $schema_b.entries (note) VALUES ('b2, after the backup')"
