@@ -312,6 +312,34 @@ gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v 
 The services keep events and their effects apart: a database from last night does not know what the others did since.
 Restore all of them from the same dump, unless only one lost its data.
 
+**When only one went back**, it has to read the events since the dump again. The broker has them for 30 days, but it knows
+them as handled: a deposit of this morning would be paid in `payments` and never reach the balance in `trading`, without a line
+in any log. So once `replace-database.sh` is through, delete the readers (durable consumers) of that service, before its Pods.
+It makes them again within a minute and reads from the first event on; what the restored database has already, its inbox
+turns away. The Pod of the service has all that it takes:
+
+```bash
+service=trading   # or payments, audit, markets, market-data; tenants and identity read no events
+kubectl exec -n prod deploy/$service -- node --input-type=module -e '
+import { connect } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+const service = process.argv[1];
+const nc = await connect({ servers: process.env.NATS_URL });
+const { streams, consumers } = await jetstreamManager(nc);
+for await (const { config } of streams.list())
+  for await (const { name } of consumers.list(config.name))
+    if (name === service || name.startsWith(service + "-")) console.log(config.name, name, await consumers.delete(config.name, name));
+await nc.close();' "$service"
+```
+
+What the service itself did since the dump stays lost: its trades, or the payments that only it knew. A market made since then
+is unknown to `markets`, while trading still holds its stakes, and nobody can resolve it. Copy such rows from `markets_old`
+before you drop it. Take `market_data` back together with `trading`, from the same dump: trading gives out the numbers of its
+trades since then a second time, and market-data would take the new trades for old ones.
+
+Do not delete the readers after a restore of the whole server: there all databases are of the same moment, and the later events
+would tell each of something that the others have forgotten.
+
 After `keycloak`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
 daily check, do so at once. Without them it happens within a day.
 
@@ -338,21 +366,25 @@ psql -U postgres -c 'DROP DATABASE restore_check'
 ```
 
 Whatever the organization did in that service since the dump is gone, so take all services back to the same dump when
-credits are involved, or the ledger and the payments disagree. Suspend the organization first. After a dump older than
+credits are involved, or the ledger and the payments disagree. Suspend the organization first: it stays suspended through
+the restore, whatever the dump says, since a service learns that from an event that does not come a second time. Only where
+the organization was gone altogether does the status of the dump return. After a dump older than
 the last deploy restart the service, which brings the schema up to date. A dump from before a change of a shared table
 does not fit any more; the script then changes nothing and says so.
 
 **Remove it** when an organization leaves:
 
-1. Its admin exports the audit log (the web app, "Export"); the export is theirs.
-2. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
+1. Its admins close and resolve every market, one without a result as `INVALID`: that gives the stakes back. In a
+   suspended organization nobody can, and what is still in a market then would be deleted with it.
+2. An admin exports the audit log (the web app, "Export"); the export is theirs.
+3. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
    Members can still withdraw credits, so wait until they have.
-3. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
+4. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
    tables and rows went and when. It refuses an organization that is not suspended. Keep the output: it is the record
    of the deletion. Its row in `tenants` stays, suspended, so the name is not given out again.
-4. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
+5. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
    may belong to others.
-5. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),
+6. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),
    the dumps after seven nights. Events hold ids, no names or addresses.
 
 Do not reactivate it afterwards: tenants would create its organization in Keycloak again, but the other services make

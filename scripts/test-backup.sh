@@ -4,7 +4,8 @@
 #   1. a backup leaves the newest seven complete dumps, and a failing one leaves the old ones alone;
 #   2. one database of a dump comes back next to the live one, with its data and its owner, and takes its place while the
 #      service goes on asking;
-#   3. one tenant comes back into the live database, and what the others wrote since the backup stays;
+#   3. one tenant comes back into the live database, suspended or not as it is now, and what the others wrote since the
+#      backup stays;
 #   4. one tenant can be removed from every database, only when suspended, and nothing of the others goes with it;
 #   5. the whole dump restores into an empty server, and database by database into one that the setup Job has prepared.
 # The tables are the parts the scripts rely on: shared.tenant_registry, a schema per tenant, and tenants' own tables.
@@ -90,7 +91,8 @@ for database in payments audit; do
   docker exec -i "$server" psql -X -q -v ON_ERROR_STOP=1 -U "$superuser" -d "$database" << SQL
 SET ROLE $database;
 CREATE SCHEMA shared;
-CREATE TABLE shared.tenant_registry (tenant_id uuid PRIMARY KEY, schema_name text NOT NULL UNIQUE);
+CREATE TABLE shared.tenant_registry (tenant_id uuid PRIMARY KEY, schema_name text NOT NULL UNIQUE,
+  status text NOT NULL DEFAULT 'active', status_version integer NOT NULL DEFAULT 0);
 CREATE TABLE shared.outbox (id int PRIMARY KEY, payload jsonb NOT NULL);
 -- Both refer to the registry, one before it in the alphabet and one after it; the last refers to the first.
 CREATE TABLE shared.links (id int PRIMARY KEY, tenant_id uuid NOT NULL REFERENCES shared.tenant_registry);
@@ -193,6 +195,8 @@ client "$work/secrets" restore-database.sh "/backup/$dump" payments
 
 say "3. one tenant back into the live database"
 query "$server" payments "DELETE FROM shared.visits WHERE tenant_id = '$a'; DELETE FROM $schema_a.entries WHERE id > 10; INSERT INTO $schema_b.entries (note) VALUES ('b2, after the backup')"
+# Suspended after the backup, as the README asks for before a restore.
+query "$server" payments "UPDATE shared.tenant_registry SET status = 'suspended', status_version = 1 WHERE tenant_id = '$a'"
 refused "a tenant into another service's database" "holds payments, not audit" "$work/secrets" tenant.sh restore "$a" audit
 refused "a tenant the backup does not know" "does not know the tenant" "$work/secrets" tenant.sh restore 018f3c1e-7a00-7000-8000-0000000000cc payments
 refused "an id that is none" "usage" "$work/secrets" tenant.sh restore "$a'; --" payments
@@ -200,7 +204,7 @@ client "$work/secrets" tenant.sh restore "$a" payments
 same "the tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 1000
 same "the next id" "$(query "$server" payments "SET ROLE payments; INSERT INTO $schema_a.entries (note) VALUES ('goes on') RETURNING id")" 1001
 same "the other tenant's rows" "$(query "$server" payments "SELECT string_agg(note, '; ' ORDER BY id) FROM $schema_b.entries")" "b1; b2, after the backup"
-same "the registry" "$(query "$server" payments "SELECT count(*) FROM shared.tenant_registry")" 2
+same "the registry" "$(query "$server" payments "SELECT string_agg(status || ' ' || status_version, ', ' ORDER BY tenant_id) FROM shared.tenant_registry")" "suspended 1, active 0"
 same "tables that refer to each other" "$(query "$server" payments "SELECT string_agg(id || ' ' || link_id, ', ' ORDER BY id) FROM shared.visits")" "1 1, 2 2"
 # A copy that can be read only in part: the file of a table is gone.
 query "$server" restore_check "CHECKPOINT"
