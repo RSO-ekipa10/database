@@ -312,6 +312,30 @@ gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v 
 The services keep events and their effects apart: a database from last night does not know what the others did since.
 Restore all of them from the same dump, unless only one lost its data.
 
+**When only one went back**, it has to read the events since the dump again. The broker has them for 30 days, but it knows
+them as handled: a deposit of this morning would be paid in `payments` and never reach the balance in `trading`, without a line
+in any log. So once `replace-database.sh` is through, delete the readers (durable consumers) of that service, before its Pods.
+It makes them again within a minute and reads from the first event on; what the restored database has already, its inbox
+turns away. The Pod of the service has all that it takes:
+
+```bash
+service=trading   # or payments, audit, markets, market-data; tenants and identity read no events
+kubectl exec -n prod deploy/$service -- node --input-type=module -e '
+import { connect } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+const service = process.argv[1];
+const nc = await connect({ servers: process.env.NATS_URL });
+const { streams, consumers } = await jetstreamManager(nc);
+for await (const { config } of streams.list())
+  for await (const { name } of consumers.list(config.name))
+    if (name === service || name.startsWith(service + "-")) console.log(config.name, name, await consumers.delete(config.name, name));
+await nc.close();' "$service"
+```
+
+What the service itself did since the dump stays lost: its trades, or the payments that only it knew. Not after a restore of the
+whole server: there all databases are of the same moment, and the later events would tell each of something that the others
+have forgotten.
+
 After `keycloak`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
 daily check, do so at once. Without them it happens within a day.
 
