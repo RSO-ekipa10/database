@@ -275,12 +275,25 @@ spec:
 ```
 
 **One database.** `sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz payments` puts it into the
-new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`). To put it in
-place of the live one, scale the service to zero, `ALTER DATABASE payments RENAME TO payments_old`, then
-`ALTER DATABASE restore_check RENAME TO payments` and `ALTER DATABASE payments OWNER TO payments`, and deploy the
-database once more: the setup Job sets the rights. Drop `payments_old` when all is well.
+new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`), and leave psql again.
+Then `sh /etc/postgres-setup/replace-database.sh payments` puts it in the place of the live one, which stays beside it as
+`payments_old`. The service may run on, and it has to: scaled to zero, Argo CD would bring it back within a minute. The
+script lets nobody into either database while it changes the names, about a second, and sets the owner and the rights. The
+service finds the new one by itself; delete its Pods once all the same, since they may remember something that is not true
+any more. Drop `payments_old` when all is well.
 
-**The whole server**, only into an empty one: the superuser is there already, so its line is left out.
+**The whole server.** On a new disk Argo CD's sync makes the roles and empty databases first, with the passwords of the
+Secret, and the services start to fill them. Then replace one after the other, from the same dump:
+
+```bash
+for database in tenants payments audit markets trading market_data keycloak; do
+  sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz $database || break
+  sh /etc/postgres-setup/replace-database.sh $database || break
+done
+```
+
+Into an empty server that nobody else reaches, the whole dump goes in at once. The superuser is there already, so its line is
+left out; the passwords are then the ones of the dump.
 
 ```bash
 gunzip -c chance-<time>.sql.gz | grep -v '^CREATE ROLE postgres;$' | psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres
@@ -292,6 +305,7 @@ Restore all of them from the same dump, unless only one lost its data.
 | Restore drill | Where | What was compared | Took |
 |---|---|---|---|
 | 2026-12-22 | `scripts/test-backup.sh`, two servers in Docker | rows, owners and rights of one database, one organization and the whole server | seconds, with a few thousand rows |
+| 2026-12-28 | `scripts/test-backup.sh`, in Docker | one database put in the place of the live one while its service went on asking; then all seven, one after the other | about a second each |
 | 2026-12-26 | AKS: a dump taken by the CronJob's own Job (188 KB), `tenants` restored from it beside the live one | rows of all six tables, equal | 10 s for the dump, 0.9 s for the restore |
 | 2026-12-28 | AKS: one organization, whose deposit and withdrawal had been deleted from `payments`, taken back from a dump made just before, then removed from all six services | the two rows, equal; the number of rows in the 152 tables of the other organizations, unchanged | 2.2 s for the restore, a second for the removal |
 
@@ -358,7 +372,7 @@ Before the first deploy:
 | Kubernetes schemas | `helm template database helm --namespace prod -f helm/values-<dev/prod>.yaml \| kubeconform -strict -summary -kubernetes-version 1.35.0` | dev 6 and prod 9 objects, all valid for the cluster's version |
 | Rules of the database | in [`chart-ci.yml`](.github/workflows/chart-ci.yml) | The Service is `postgres`, nothing is exposed outside the cluster, one replica on a claim, every image by digest, no Secret rendered, the setup and test hooks exist, prod renders the NetworkPolicy and the backup with a claim that outlives the release, dev no backup |
 | Schema refusals | `scripts/schema-refusals.sh` | 25 cases: what must be refused is, what the workflow passes is accepted |
-| Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; one database comes back with its rows and owner; one organization comes back while the others keep what they wrote since, or nothing changes when a part cannot be read; one organization is removed everywhere, only when suspended; the whole dump restores into an empty server |
+| Backup and restore | `scripts/test-backup.sh` | Seven complete dumps stay, also when a later backup fails; one database comes back with its rows and owner, and takes the place of the live one while its service goes on asking; one organization comes back while the others keep what they wrote since, or nothing changes when a part cannot be read; one organization is removed everywhere, only when suspended; the whole dump restores into an empty server, and database by database into one that the setup Job has prepared |
 | Lost clients | `scripts/test-lost-client.sh` | Two clients that hold a lock are cut from the network: the quiet one's is free after about 60 s, that of the one with an answer on its way after about 70 s, and a third client that is quiet but still there keeps its own. Without the settings all are still held after 77 s. A fourth reads through `lib.sh`, stops for 75 s and still gets all of its 300 000 rows |
 | Setup Job and access test | `scripts/test-setup.sh` | The first run creates 8 roles (with `trading_app` of `scripts/test-values.yaml`) and 7 databases, the second creates and changes nothing; every role reaches its own database and is refused on the 8 others (the other service databases, `postgres`, `template1`); a rotated password is refused until the next run and works after it, and the old one stops working; the fast stop (the preStop command, then the image's SIGINT) exits 0 and the server starts again on its data |
 

@@ -2,10 +2,11 @@
 # Runs the chart's backup, restore and tenant scripts against a throwaway PostgreSQL in Docker, with the image, the
 # scripts and the environment of the rendered chart, as user 70 on a read-only root file system. It checks that
 #   1. a backup leaves the newest seven complete dumps, and a failing one leaves the old ones alone;
-#   2. one database of a dump comes back next to the live one, with its data and its owner;
+#   2. one database of a dump comes back next to the live one, with its data and its owner, and takes its place while the
+#      service goes on asking;
 #   3. one tenant comes back into the live database, and what the others wrote since the backup stays;
 #   4. one tenant can be removed from every database, only when suspended, and nothing of the others goes with it;
-#   5. the whole dump restores into an empty server.
+#   5. the whole dump restores into an empty server, and database by database into one that the setup Job has prepared.
 # The tables are the parts the scripts rely on: shared.tenant_registry, a schema per tenant, and tenants' own tables.
 #
 # Needs docker, helm and python3 with PyYAML. CPUS (default 1) caps each container.
@@ -17,7 +18,7 @@ cpus=${CPUS:-1}
 work=$(mktemp -d)
 
 finish() {
-  docker rm -f "$server" "$server-empty" > /dev/null 2>&1 || true
+  docker rm -f "$server" "$server-empty" "$server-new" > /dev/null 2>&1 || true
   # The dumps belong to user 70.
   docker run --rm -v "$work:/work" "$image" rm -rf /work/backup > /dev/null 2>&1 || true
   rm -rf "$work"
@@ -57,11 +58,11 @@ start() {
   die "$1 did not get ready"
 }
 # A script of the ConfigMap as the backup's Pod would run it: client <secrets> <script> <argument>...
-client() {
+client() { # ON names another server than the usual one
   local secrets=$1 script=$2
   shift 2
   docker run --rm --cpus "$cpus" --user 70:70 --read-only --tmpfs /tmp:uid=70,gid=70,mode=1777 \
-    --network "container:$server" -v "$work/setup:/etc/postgres-setup:ro" -v "$secrets:/run/secrets/database:ro" -v "$work/backup:/backup" \
+    --network "container:${ON:-$server}" -v "$work/setup:/etc/postgres-setup:ro" -v "$secrets:/run/secrets/database:ro" -v "$work/backup:/backup" \
     --env-file "$work/backup.env" -e PGHOST=127.0.0.1 -e BACKUP_DIR=/backup "$image" sh "/etc/postgres-setup/$script" "$@"
 }
 refused() {
@@ -137,6 +138,35 @@ same "restored rows" "$(query "$server" restore_check "SELECT count(*), min(note
 same "restored owner" "$(query "$server" restore_check "SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('shared', '$schema_a')")" payments
 refused "a second restore over the first" "exists already" "$work/secrets" restore-database.sh "/backup/$dump" audit
 
+say "2b. the restored database in the place of the live one"
+# The service: one session that stays, in the middle of a transaction, and a new one every tenth of a second. The Secret's
+# password, as its pool would.
+key=$(awk '$1 == "payments" { print $4 }' "$work/setup/roles.conf")
+service() { docker exec -e "PGPASSWORD=$(< "$work/secrets/$key")" "$server" psql -X -At -h 127.0.0.1 -U payments -d payments -c "$1"; }
+query "$server" payments "INSERT INTO $schema_a.entries (note) VALUES ('after the backup')"
+refused "another database than the restored one" "holds payments, not audit" "$work/secrets" replace-database.sh audit
+service "BEGIN; SELECT 1; SELECT pg_sleep(120)" > "$work/session" 2>&1 &
+session=$!
+for _ in $(seq 100); do
+  service "SELECT count(*) FROM $schema_a.entries" || true
+  sleep 0.1
+done > "$work/asked" 2>&1 &
+asking=$!
+sleep 2
+client "$work/secrets" replace-database.sh payments
+wait "$session" || true
+grep -q "terminating connection" "$work/session" || die "the open session was not ended: $(cat "$work/session")"
+wait "$asking"
+same "what the service reads before and after, errors left out" "$(grep -E '^[0-9]+$' "$work/asked" | uniq | tr '\n' ' ')" "1001 1000 "
+same "sessions turned away, apart from the ones that were ended" \
+  "$(grep -vE '^[0-9]+$|not currently accepting connections|terminating connection|server closed the connection|This probably means|before or while processing|connection to server was lost|^$' "$work/asked" || true)" ""
+same "the owner and the rights" "$(query "$server" postgres "SELECT pg_get_userbyid(datdba), has_database_privilege('audit', oid, 'CONNECT'), shobj_description(oid, 'pg_database') IS NULL FROM pg_database WHERE datname = 'payments'")" "payments|f|t"
+same "the one before is still there, closed" "$(query "$server" postgres "SELECT datallowconn FROM pg_database WHERE datname = 'payments_old'")" f
+refused "a second time" "holds nothing, not payments" "$work/secrets" replace-database.sh payments
+client "$work/secrets" restore-database.sh "/backup/$dump" payments
+refused "while the one before is still there" "payments_old exists already" "$work/secrets" replace-database.sh payments
+query "$server" postgres "DROP DATABASE payments_old"
+
 say "3. one tenant back into the live database"
 query "$server" payments "DELETE FROM shared.visits WHERE tenant_id = '$a'; DELETE FROM $schema_a.entries WHERE id > 10; INSERT INTO $schema_b.entries (note) VALUES ('b2, after the backup')"
 refused "a tenant into another service's database" "holds payments, not audit" "$work/secrets" tenant.sh restore "$a" audit
@@ -190,5 +220,17 @@ docker run --rm --user 70:70 -v "$work/backup:/backup:ro" "$image" gunzip -c "/b
 same "databases" "$(query "$server-empty" postgres "SELECT count(*) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'")" 7
 same "rows of tenant A in payments" "$(query "$server-empty" payments "SELECT count(*) FROM $schema_a.entries")" 1000
 same "who may connect to payments" "$(query "$server-empty" payments "SELECT has_database_privilege('audit', 'payments', 'CONNECT')")" f
+
+say "5b. every database into a server whose setup Job has run, with the services at its door"
+start "$server-new"
+ON=$server-new client "$work/secrets" setup-databases.sh > /dev/null
+docker exec "$server-new" psql -X -q -U "$superuser" -d payments -c "SET ROLE payments; CREATE SCHEMA shared; CREATE TABLE shared.made_by_a_migration ()"
+for database in $(awk '$3 == "owner" { print $2 }' "$work/setup/roles.conf"); do
+  ON=$server-new client "$work/secrets" restore-database.sh "/backup/$dump" "$database" > /dev/null
+  ON=$server-new client "$work/secrets" replace-database.sh "$database"
+done
+same "rows of tenant A in payments" "$(query "$server-new" payments "SELECT count(*) FROM $schema_a.entries")" 1000
+same "nothing of the empty one" "$(query "$server-new" payments "SELECT count(*) FROM pg_tables WHERE tablename = 'made_by_a_migration'")" 0
+ON=$server-new client "$work/secrets" check-access.sh | tail -n 1
 
 printf '\nall checks passed\n'

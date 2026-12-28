@@ -14,7 +14,7 @@ data:
     {{- .Files.Get "files/setup-databases.sh" | nindent 4 }}
   check-access.sh: |
     {{- .Files.Get "files/check-access.sh" | nindent 4 }}
-  {{- range $script := list "lib.sh" "backup.sh" "restore-database.sh" "tenant.sh" }}
+  {{- range $script := list "lib.sh" "backup.sh" "restore-database.sh" "replace-database.sh" "tenant.sh" }}
   {{ $script }}: |
     {{- $.Files.Get (printf "files/%s" $script) | nindent 4 }}
   {{- end }}
