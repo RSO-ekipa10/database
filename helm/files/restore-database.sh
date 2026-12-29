@@ -8,7 +8,7 @@ export PGAPPNAME=database-restore
 dump=${1:?the dump} database=${2:?the database}
 
 [ -s "$dump" ] || die "no dump $dump"
-service_databases | grep -qx "$database" || die "$database is no database of a service"
+is_service_database "$database" || die "$database is no database of a service"
 [ -z "$(sql -At -c "SELECT 1 FROM pg_database WHERE datname = '$scratch'")" ] || die "$scratch exists already: look at it, then drop it"
 
 sql -c "CREATE DATABASE $scratch" -c "REVOKE ALL ON DATABASE $scratch FROM PUBLIC"

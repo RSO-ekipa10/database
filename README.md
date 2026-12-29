@@ -25,11 +25,11 @@ local equivalent, with the same names, is `infrastructure/local` (its compose fi
 
 ## What the chart deploys
 
-With the prod values `helm template` renders nine objects: the **StatefulSet** `postgres` with one replica and one
+With the prod values `helm template` renders ten objects: the **StatefulSet** `postgres` with one replica and one
 8 GiB PersistentVolumeClaim (`data-postgres-0`); two **Services**, the ClusterIP `postgres` and the headless
 `postgres-headless` the StatefulSet needs; the ConfigMap `postgres-setup` (the scripts and the list of roles, no
-passwords); the setup **Job**, a hook; the backup's **CronJob** and its 2 GiB claim; the **NetworkPolicy**; and the
-access-test Pod, which only `helm test` creates. The dev values render the same without the NetworkPolicy and the
+passwords); the setup **Job**, a hook; the backup's **CronJob** and its 2 GiB claim; the two **NetworkPolicies**; and the
+access-test Pod, which only `helm test` creates. The dev values render the same without the NetworkPolicies and the
 backup. There is no Secret (the pipeline makes it), no Ingress, no
 LoadBalancer, no NodePort and no exporter sidecar.
 
@@ -42,7 +42,7 @@ LoadBalancer, no NodePort and no exporter sidecar.
 | Replicas | 1 | One small node (ADR-029, ADR-039); a replica would need streaming replication and a second disk |
 | Image | `postgres:18.7-alpine` by the digest of its multi-platform index (`sha256:8b91ad9f...1ce5`) | The tag of the services' compose files; a tag can move, a digest cannot. The setup Job and the access test run the same image |
 | Databases and roles | tenants, payments, audit, markets, trading, market_data, keycloak; each owned by the role of the same name | The names of the local init script; market-data's are `market_data` |
-| Connection limits | 10 per service role, 13 for tenants, payments and audit, 20 for keycloak, `max_connections` 100 | A bulkhead: one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`), so two Pods fit during a rolling update. The three with 13 begin an update with a canary, whose pool of 2 is still open then; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
+| Connection limits | 10 per service role, 13 for tenants, payments and audit, 20 for keycloak, `max_connections` 100 | A bulkhead: one leaking pool cannot take the server. A service's pool holds 5 per Pod (`DATABASE_POOL_MAX`; markets, trading and market-data 4), so two Pods fit during a rolling update. The three with 13 begin an update with a canary, whose pool of 2 is still open then; Keycloak's pool stays at 15 or below ("Deploy"). A role at its limit is turned away on every database, the access test's login included, so each role needs one free connection. The render fails when the limits leave fewer than 5 of `max_connections` |
 | Server settings | `shared_buffers` 128MB, `max_wal_size` 512MB, `temp_file_limit` 512MB | Small node, small disk; neither the WAL of a burst nor the sorting of one large query can fill the volume. A server whose WAL finds no room ends itself, and does not start again before the disk is larger |
 | Lost clients | `tcp_keepalives_idle` 30s, `tcp_keepalives_interval` 10s, `tcp_user_timeout` 60s | When a node goes, nobody closes the connections of its Pods. The server would keep them, and their locks, for as long as Linux does: two hours for a quiet client, about a quarter of an hour for one that owes the receipt of an answer. Now both end after about a minute. The probes alone do not reach the second kind: none go out while an answer waits for its receipt. `tcp_user_timeout` also ends a client that is there but reads nothing for a minute. A restore does that while the other end of its pipe is busy, so the scripts of `helm/files/lib.sh` turn it off for themselves; a dump by hand needs `PGOPTIONS="-c tcp_user_timeout=0"` too |
 | Memory | request 384 Mi, limit 768 Mi | Below |
@@ -184,7 +184,8 @@ PostgreSQL counts for a transaction, waits for the next statement included (`act
   would fill the pool of one Pod, and the node's processor is at its end long before.
 - **A slow database does.** When every transaction takes a second (a lock, a disk that is out of credits), five a second are
   enough. That is why the services limit how long a statement may take and how long a request waits for a connection.
-- **The limits of the roles** follow from the Pods, not from the load. During an update two Pods of a service run, 2 × 5 = 10.
+- **The limits of the roles** follow from the Pods, not from the load. During an update two Pods of a service run, 2 × 5 = 10
+  (2 × 4 in markets, trading and market-data, whose two Pods always run).
   tenants, payments and audit begin with a canary that has a pool of 2, and the access test needs one: 13. A third Pod
   needs a higher limit or smaller pools first. All limits together are 89, and the 5 that the templates insist on leaving
   free are for the superuser.
@@ -276,7 +277,14 @@ spec:
 ```
 
 **One database.** `sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz payments` puts it into the
-new database `restore_check`, next to the live one. Look at it (`psql -U postgres -d restore_check`), and leave psql again.
+new database `restore_check`, next to the live one. Look at it, and leave psql again. Without the password from the
+Secret's file psql asks for one:
+
+```bash
+export PGUSER=postgres PGPASSWORD="$(cat /run/secrets/database/POSTGRES_PASSWORD)"   # once in the restore Pod
+psql -d restore_check
+```
+
 Then `sh /etc/postgres-setup/replace-database.sh payments` puts it in the place of the live one, which stays beside it as
 `payments_old`. The service may run on, and it has to: scaled to zero, Argo CD would bring it back within a minute. The
 script lets nobody into either database while it changes the names, about a second. Names, owner and rights change together
@@ -295,10 +303,13 @@ Secret, and the services start to fill them. Then replace one after the other, f
 
 ```bash
 for database in tenants payments audit markets trading market_data keycloak; do
-  sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz $database || break
-  sh /etc/postgres-setup/replace-database.sh $database || break
+  sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz $database &&
+    sh /etc/postgres-setup/replace-database.sh $database || { echo "stopped at $database"; break; }
 done
 ```
+
+When it stops, drop `restore_check` if it is there, and run the loop again with the databases that are left: those with a
+`<name>_old` beside them are done.
 
 Now delete the Pods of `identity`, and when it is ready those of the services. Before that no login works.
 
@@ -320,27 +331,85 @@ turns away. The Pod of the service has all that it takes:
 
 ```bash
 service=trading   # or payments, audit, markets, market-data; tenants and identity read no events
+streams=          # all it reads; for market-data taken back with trading "MARKETS TENANTS", see below
 kubectl exec -n prod deploy/$service -- node --input-type=module -e '
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-const service = process.argv[1];
+const [service, ...only] = process.argv.slice(1);
 const nc = await connect({ servers: process.env.NATS_URL });
 const { streams, consumers } = await jetstreamManager(nc);
-for await (const { config } of streams.list())
+for await (const { config } of streams.list()) {
+  if (only.length > 0 && !only.includes(config.name)) continue;
   for await (const { name } of consumers.list(config.name))
     if (name === service || name.startsWith(service + "-")) console.log(config.name, name, await consumers.delete(config.name, name));
-await nc.close();' "$service"
+}
+await nc.close();' "$service" $streams
 ```
 
 What the service itself did since the dump stays lost: its trades, or the payments that only it knew. A market made since then
 is unknown to `markets`, while trading still holds its stakes, and nobody can resolve it. Copy such rows from `markets_old`
-before you drop it. Take `market_data` back together with `trading`, from the same dump: trading gives out the numbers of its
-trades since then a second time, and market-data would take the new trades for old ones.
+before you drop it.
 
-Do not delete the readers after a restore of the whole server: there all databases are of the same moment, and the later events
-would tell each of something that the others have forgotten.
+**`trading` takes `market_data` with it.** trading gives out the numbers of its trades since the dump a second time, and
+market-data would take the new trades for old ones. So take both back from the same dump:
 
-After `keycloak`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
+1. Pause trading (`ORDERS_ENABLED: "false"` in its runtime settings, no restart). A trade between the two replacements would be
+   lost to market-data.
+2. Restore and replace `trading`, then `market_data`.
+3. Delete the readers of `trading`, and those of `market-data` with `streams="MARKETS TENANTS"` only. Its reader of the stream
+   TRADING has to stay where it is: read from the first event on, that stream has the trades that trading has forgotten.
+4. Empty the stream TRADING. Otherwise it keeps the forgotten trades for 30 days, and should market-data ever read it from the
+   first event on, because its reader was deleted for another reason or got lost, they would count as real ones. While a reader
+   still has something to read, the command says so and changes nothing.
+5. Delete the Pods of both, and let trading go on.
+
+```bash
+kubectl exec -n prod deploy/market-data -- node --input-type=module -e '
+import { connect } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+const nc = await connect({ servers: process.env.NATS_URL });
+const { streams, consumers } = await jetstreamManager(nc);
+let left = 0;
+for await (const { name, num_pending, num_ack_pending } of consumers.list("TRADING")) {
+  left += num_pending + num_ack_pending;
+  if (num_pending + num_ack_pending > 0) console.log(name, "has", num_pending + num_ack_pending, "events to read: run this again later");
+}
+if (left === 0) console.log("events deleted:", (await streams.purge("TRADING")).purged);
+await nc.close();'
+```
+
+A restore of `audit` or `payments` alone within the next 30 days then misses what trading said before this.
+
+**When `tenants` alone went back**, the others know more than it does. It has forgotten suspensions, and a new one would count from
+the old number, which markets and trading ignore as out of date: tenants says "suspended", and the organization trades on. It has
+forgotten the people who joined since, whose roles stay in Keycloak. Take both from the database before, if it can be read:
+
+```bash
+psql -d postgres -c 'ALTER DATABASE tenants_old ALLOW_CONNECTIONS true'
+psql -d tenants_old -c "COPY (SELECT id, status, status_version, suspended_at, suspended_reason FROM shared.tenants) TO stdout" |
+  psql -d tenants --single-transaction -v ON_ERROR_STOP=1 \
+    -c "CREATE TEMP TABLE newer (id uuid, status text, status_version integer, suspended_at timestamptz, suspended_reason text)" \
+    -c "COPY newer FROM stdin" \
+    -c "UPDATE shared.tenants t SET status = n.status, status_version = n.status_version, suspended_at = n.suspended_at,
+          suspended_reason = n.suspended_reason FROM newer n WHERE n.id = t.id AND n.status_version > t.status_version"
+psql -d tenants_old -c "COPY (SELECT tenant_id, user_id, role, joined_at, updated_at FROM shared.memberships) TO stdout" |
+  psql -d tenants --single-transaction -v ON_ERROR_STOP=1 -c "CREATE TEMP TABLE newer (LIKE shared.memberships)" \
+    -c "COPY newer FROM stdin" \
+    -c "INSERT INTO shared.memberships SELECT n.* FROM newer n JOIN shared.tenants t ON t.id = n.tenant_id
+          ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role, updated_at = EXCLUDED.updated_at"
+```
+
+If it cannot be read, raise every number (`UPDATE shared.tenants SET status_version = status_version + 1000`), suspend and reactivate
+once more what has changed since the dump, and compare the members of each organization in Keycloak with the list in the web
+app. Organizations made since the dump are lost to tenants either way: the other services and Keycloak still have them.
+
+Do not delete the readers after a restore of the whole server: there all databases are of nearly the same moment, and the later
+events would tell each of something that the others have forgotten. Nearly: the dump takes one database after the other, some
+seconds apart, so the last trades before it may be missing in the audit log and in market_data.
+
+**After every restore** remove again whoever has left since the dump ("One organization"): their data is back.
+
+After `keycloak` or `tenants`, let tenants bring the accounts up to date with its own memberships: two statements in its README, under the
 daily check, do so at once. Without them it happens within a day.
 
 | Restore drill | Where | What was compared | Took |
@@ -362,7 +431,7 @@ something:
 ```bash
 sh /etc/postgres-setup/restore-database.sh /backup/chance-<time>.sql.gz payments
 sh /etc/postgres-setup/tenant.sh restore <tenant id> payments
-psql -U postgres -c 'DROP DATABASE restore_check'
+psql -d postgres -c 'DROP DATABASE restore_check'
 ```
 
 Whatever the organization did in that service since the dump is gone, so take all services back to the same dump when
@@ -380,15 +449,19 @@ does not fit any more; the script then changes nothing and says so.
 3. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
    Members can still withdraw credits, so wait until they have.
 4. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
-   tables and rows went and when. It refuses an organization that is not suspended. Keep the output: it is the record
-   of the deletion. Its row in `tenants` stays, suspended, so the name is not given out again.
+   tables and rows went and when. It refuses an organization that is not suspended, or while a service has not read its last
+   status change: that event would make the schema again. "does not know the tenant" in a first run means that the service has
+   not even read that it exists; run it again once it has. Keep the output: it is the record of the deletion. Its row in
+   `tenants` stays, suspended, so the name is not given out again.
 5. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
    may belong to others.
 6. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),
-   the dumps after seven nights. Events hold ids, no names or addresses.
+   the dumps after seven newer ones: a week when the cluster runs every night, longer when it does not. What a restore has
+   left goes by hand (`<database>_old`, `restore_check`). Events hold ids and no names or addresses of people, but the name
+   of the organization and what its members wrote: the questions of its markets, the reason of the suspension.
 
-Do not reactivate it afterwards: tenants would create its organization in Keycloak again, but the other services make
-a tenant's schema only from the event of its creation.
+Do not reactivate it afterwards: markets and trading would begin new, empty books for it, and the other services know nothing of
+it any more.
 
 ## Deploy
 

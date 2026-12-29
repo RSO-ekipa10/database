@@ -12,8 +12,8 @@ secrets_dir=${SECRETS_DIR:-/run/secrets/database}
 : "${PGHOST:?}" "${SUPERUSER:?}" "${SUPERUSER_PASSWORD_KEY:?}"
 export PGUSER="$SUPERUSER" PGDATABASE=postgres PGCONNECT_TIMEOUT=5
 # tcp_user_timeout also ends a connection whose client does not read for that long. A dump waits here while the other end
-# of its pipe is busy with a large statement.
-export PGOPTIONS="-c tcp_user_timeout=0"
+# of its pipe is busy with a large statement. temp_file_limit would end the build of a large index.
+export PGOPTIONS="-c tcp_user_timeout=0 -c temp_file_limit=-1"
 
 die() {
   echo "$*" >&2
@@ -31,6 +31,10 @@ sql() {
 # The databases of the services, one per line.
 service_databases() {
   awk '$3 == "owner" { print $2 }' "$roles_conf"
+}
+# Not a pipe into "grep -q": it leaves at its match, and pipefail then counts the writer it cut off.
+is_service_database() {
+  [ -n "$(awk -v name="$1" '$3 == "owner" && $2 == name' "$roles_conf")" ]
 }
 
 # Where restore-database.sh puts a database of a dump, and tenant.sh takes a tenant from.

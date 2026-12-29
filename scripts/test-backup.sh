@@ -38,6 +38,7 @@ say "render the chart and take out what the Pods run"
 helm template database "$root/helm" --namespace prod -f "$root/helm/values-prod.yaml" -f "$root/scripts/test-values.yaml" > "$work/render.yaml"
 python3 "$root/scripts/extract_render.py" "$work/render.yaml" "$work"
 image=$(< "$work/image")
+mapfile -t server_args < "$work/server-args"
 superuser=$(sed -n 's/^POSTGRES_USER=//p' "$work/server.env")
 superuser_file=$(sed -n 's/^POSTGRES_PASSWORD_FILE=//p' "$work/server.env")
 mkdir -m 0755 "$work/secrets" "$work/wrong"
@@ -50,7 +51,7 @@ mkdir -m 0777 "$work/backup"
 start() {
   docker run -d --name "$1" --cpus "$cpus" --user 70:70 --read-only \
     --tmpfs /var/run/postgresql:uid=70,gid=70,mode=0775 --tmpfs /tmp:uid=70,gid=70,mode=1777 --tmpfs /var/lib/postgresql:uid=70,gid=70 \
-    -v "$work/secrets:$(dirname "$superuser_file"):ro" --env-file "$work/server.env" "$image" > /dev/null
+    -v "$work/secrets:$(dirname "$superuser_file"):ro" --env-file "$work/server.env" "$image" "${server_args[@]}" > /dev/null
   for _ in $(seq 90); do
     docker exec "$1" pg_isready -q -h 127.0.0.1 && return 0
     sleep 1
@@ -111,7 +112,7 @@ done
 docker exec -i "$server" psql -X -q -v ON_ERROR_STOP=1 -U "$superuser" -d tenants << SQL
 SET ROLE tenants;
 CREATE SCHEMA shared;
-CREATE TABLE shared.tenants (id uuid PRIMARY KEY, status text NOT NULL);
+CREATE TABLE shared.tenants (id uuid PRIMARY KEY, status text NOT NULL, status_version integer NOT NULL DEFAULT 0);
 CREATE TABLE shared.memberships (tenant_id uuid REFERENCES shared.tenants, user_id text, PRIMARY KEY (tenant_id, user_id));
 ALTER TABLE shared.memberships ENABLE ROW LEVEL SECURITY;
 ALTER TABLE shared.memberships FORCE ROW LEVEL SECURITY;
@@ -132,6 +133,9 @@ grep -q 'chance-20260108T' "$work/first" || die "the newest of the old dumps is 
 if grep 'chance-20260102T' "$work/first"; then die "an old dump stayed in place of a newer one"; fi
 dump=$(tail -n 1 "$work/first")
 refused "a backup with a wrong password" "password authentication failed" "$work/wrong" backup.sh
+query "$server" postgres "ALTER DATABASE markets ALLOW_CONNECTIONS false"
+refused "a backup while a database lets nobody in" "the dump has no database markets" "$work/secrets" backup.sh
+query "$server" postgres "ALTER DATABASE markets ALLOW_CONNECTIONS true"
 dumps | grep -v '\.part$' | diff "$work/first" - || die "the failing backup changed the good ones"
 echo "after a failing backup the seven are still there"
 
@@ -141,6 +145,19 @@ client "$work/secrets" restore-database.sh "/backup/$dump" payments
 same "restored rows" "$(query "$server" restore_check "SELECT count(*), min(note), max(id) FROM $schema_a.entries")" "1000|a1|1000"
 same "restored owner" "$(query "$server" restore_check "SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('shared', '$schema_a')")" payments
 refused "a second restore over the first" "exists already" "$work/secrets" restore-database.sh "/backup/$dump" audit
+
+# A dump without the database, and one that breaks off in it, are both refused, and nothing takes the live one's place.
+docker run --rm --user 70:70 -v "$work/backup:/backup" "$image" sh -c "
+  gunzip -c '/backup/$dump' | sed 's/^.connect audit\$/\\\\connect another/' | gzip > /backup/without-audit.sql.gz
+  gunzip -c '/backup/$dump' | awk '{ print } /^.connect audit\$/ { inside = 1 } inside && /^COPY/ { print \"half a row\"; exit }' | gzip > /backup/half.sql.gz"
+query "$server" postgres "DROP DATABASE restore_check"
+for kind in without-audit half; do
+  refused "a dump: $kind" "audit could not be read" "$work/secrets" restore-database.sh "/backup/$kind.sql.gz" audit
+  refused "an exchange after it" "holds nothing, not audit" "$work/secrets" replace-database.sh audit
+  query "$server" postgres "DROP DATABASE restore_check"
+done
+docker run --rm --user 70:70 -v "$work/backup:/backup" "$image" rm /backup/without-audit.sql.gz /backup/half.sql.gz
+client "$work/secrets" restore-database.sh "/backup/$dump" payments
 
 say "2b. the restored database in the place of the live one"
 # The service: one session that stays, in the middle of a transaction, and a new one every tenth of a second. The Secret's
@@ -200,7 +217,23 @@ query "$server" payments "UPDATE shared.tenant_registry SET status = 'suspended'
 refused "a tenant into another service's database" "holds payments, not audit" "$work/secrets" tenant.sh restore "$a" audit
 refused "a tenant the backup does not know" "does not know the tenant" "$work/secrets" tenant.sh restore 018f3c1e-7a00-7000-8000-0000000000cc payments
 refused "an id that is none" "usage" "$work/secrets" tenant.sh restore "$a'; --" payments
-client "$work/secrets" tenant.sh restore "$a" payments
+# One question after the other goes wrong, as when the name of the server cannot be looked up for a moment.
+for number in $(seq 30); do
+  cat > "$work/stubs/psql" << STUB
+#!/bin/sh
+n=1
+until mkdir "/tmp/question-\$n" 2> /dev/null; do n=\$((n + 1)); done
+[ "\$n" -ne $number ] || { echo "could not translate host name" >&2; exit 2; }
+exec /usr/local/bin/psql "\$@"
+STUB
+  if STUBS=$work/stubs client "$work/secrets" tenant.sh restore "$a" payments > "$work/ended" 2>&1; then
+    if grep "could not translate" "$work/ended"; then die "a restore whose question $number failed counts as done"; fi
+    break
+  fi
+  same "the tenant after question $number failed" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 10
+done
+[[ $number -gt 5 && $number -lt 30 ]] || die "expected some questions, each of which ends the restore, got $number"
+echo "refused: a restore of which any one of $((number - 1)) questions fails"
 same "the tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_a.entries")" 1000
 same "the next id" "$(query "$server" payments "SET ROLE payments; INSERT INTO $schema_a.entries (note) VALUES ('goes on') RETURNING id")" 1001
 same "the other tenant's rows" "$(query "$server" payments "SELECT string_agg(note, '; ' ORDER BY id) FROM $schema_b.entries")" "b1; b2, after the backup"
@@ -225,8 +258,23 @@ query "$server" postgres "DROP DATABASE restore_check"
 
 say "4. remove one tenant everywhere"
 refused "an active tenant" "only a suspended one" "$work/secrets" tenant.sh remove "$a"
-query "$server" tenants "UPDATE shared.tenants SET status = 'suspended' WHERE id = '$a'"
-client "$work/secrets" tenant.sh remove "$a" | tee "$work/removed"
+# Suspended, active again and suspended: payments has read all of it, audit nothing and then only the first.
+query "$server" tenants "UPDATE shared.tenants SET status = 'suspended', status_version = 3 WHERE id = '$a'"
+query "$server" payments "UPDATE shared.tenant_registry SET status_version = 3 WHERE tenant_id = '$a'"
+refused "a tenant that a service still holds for active" "in audit the tenant $a is still active" "$work/secrets" tenant.sh remove "$a"
+query "$server" audit "UPDATE shared.tenant_registry SET status = 'suspended', status_version = 1 WHERE tenant_id = '$a'"
+refused "a tenant whose last suspension a service has not read" "in audit the tenant $a is still suspended at change 1 of 3" "$work/secrets" tenant.sh remove "$a"
+query "$server" audit "UPDATE shared.tenant_registry SET status_version = 3 WHERE tenant_id = '$a'"
+# Somebody holds a table: the database is changed as a whole or not at all.
+docker exec "$server" psql -X -q -U "$superuser" -d payments -c "BEGIN; LOCK TABLE shared.links IN SHARE MODE; SELECT pg_sleep(16)" > /dev/null &
+holder=$!
+sleep 1
+refused "a removal while a table is held" "payments was not changed" "$work/secrets" tenant.sh remove "$a"
+same "the schema after it" "$(query "$server" payments "SELECT count(*) > 0 FROM $schema_a.entries")" t
+wait "$holder"
+# The second run finishes the first; the record is what both have printed.
+mv "$work/refused" "$work/removed"
+client "$work/secrets" tenant.sh remove "$a" | tee -a "$work/removed"
 grep -q '^payments: 1 tables of its schema dropped$' "$work/removed" || die "the record misses the schema of payments"
 grep -q '^tenants: 2 rows of memberships deleted$' "$work/removed" || die "the record misses the memberships"
 for database in payments audit; do
@@ -237,7 +285,8 @@ done
 same "the other tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_b.entries")" 2
 same "memberships left" "$(query "$server" tenants "SELECT string_agg(user_id, ' ' ORDER BY user_id) FROM shared.memberships")" "both new"
 same "the tenant's own row stays as the record" "$(query "$server" tenants "SELECT status FROM shared.tenants WHERE id = '$a'")" suspended
-client "$work/secrets" tenant.sh remove "$a" > /dev/null
+client "$work/secrets" tenant.sh remove "$a" > "$work/again"
+grep -q '^audit: does not know the tenant$' "$work/again" || die "the second run does not say that audit no longer knows the tenant"
 echo "a second run is harmless"
 
 say "5. the whole dump into an empty server"

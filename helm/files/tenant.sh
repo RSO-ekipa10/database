@@ -50,6 +50,10 @@ restore() {
   done
   [ -n "$known" ] || die "the backup of $database does not know the tenant $tenant"
   with_status=$(status_tables "$database")
+  # Asked before the first change and each on a line of its own: inside the block a question that fails is an empty answer,
+  # and the tenant would be deleted and not put back.
+  other_way=$(tables_of "$scratch" DESC)
+  has_schema=$(sql -At -d "$scratch" -c "SELECT to_regnamespace('$schema')")
 
   # Whatever cannot be read ends the transaction instead of being left out.
   {
@@ -60,10 +64,10 @@ restore() {
       echo "INSERT INTO pg_temp.kept SELECT '$table', status, status_version FROM shared.$table WHERE tenant_id = '$tenant';"
     done
     echo "DROP SCHEMA IF EXISTS $schema CASCADE;"
-    for table in $(tables_of "$scratch" DESC); do
+    for table in $other_way; do
       echo "DELETE FROM shared.$table WHERE tenant_id = '$tenant';"
     done
-    if [ -n "$(sql -At -d "$scratch" -c "SELECT to_regnamespace('$schema')")" ]; then
+    if [ -n "$has_schema" ]; then
       pg_dump -w -d "$scratch" --schema="$schema" || echo "SELECT 1/0; -- the schema could not be read"
     fi
     for table in $tables; do
@@ -83,6 +87,20 @@ restore() {
 remove() {
   status=$(sql -At -d tenants -c "SELECT status FROM shared.tenants WHERE id = '$tenant'")
   [ "$status" = suspended ] || die "the tenant $tenant is ${status:-unknown}: only a suspended one can be removed"
+  version=$(sql -At -d tenants -c "SELECT status_version FROM shared.tenants WHERE id = '$tenant'")
+  # A service with a status change still to read would make the tenant's schema again when it does. "suspended" alone may
+  # be the time before the last.
+  for database in $(service_databases); do
+    with_status=$(status_tables "$database")
+    for table in $with_status; do
+      status=$(sql -At -d "$database" -c "SELECT status || ' at change ' || status_version || ' of $version' FROM shared.$table
+        WHERE tenant_id = '$tenant' AND (status <> 'suspended' OR status_version < $version)")
+      [ -z "$status" ] || die "in $database the tenant $tenant is still $status: wait until the service has read the suspension"
+      # Nothing to refuse: a second run finds the tenant gone. In a first one the service has not even read that it exists.
+      known=$(sql -At -d "$database" -c "SELECT 1 FROM shared.$table WHERE tenant_id = '$tenant'")
+      [ -n "$known" ] || echo "$database: does not know the tenant"
+    done
+  done
   for database in $(service_databases); do
     tables=$(tables_of "$database" DESC)
     [ -n "$tables" ] || continue
