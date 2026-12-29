@@ -429,8 +429,10 @@ does not fit any more; the script then changes nothing and says so.
 3. The platform admin suspends it (`POST /v1/tenants/<id>/suspend`), with the reason. From here on nobody can trade.
    Members can still withdraw credits, so wait until they have.
 4. `sh /etc/postgres-setup/tenant.sh remove <tenant id>` deletes it from every service's database and prints how many
-   tables and rows went and when. It refuses an organization that is not suspended, or that a service still holds for
-   active because it has not read the event. Keep the output: it is the record of the deletion. Its row in `tenants` stays, suspended, so the name is not given out again.
+   tables and rows went and when. It refuses an organization that is not suspended, or while a service has not read its last
+   status change: that event would make the schema again. "does not know the tenant" in a first run means that the service has
+   not even read that it exists; run it again once it has. Keep the output: it is the record of the deletion. Its row in
+   `tenants` stays, suspended, so the name is not given out again.
 5. Delete the organization in Keycloak (realm `chance`, Organizations, the one named by the id). The users stay: they
    may belong to others.
 6. The rest goes by itself: events leave the broker and the services' outboxes after `STREAM_MAX_AGE_DAYS` (30 days),

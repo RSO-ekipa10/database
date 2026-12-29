@@ -87,12 +87,18 @@ restore() {
 remove() {
   status=$(sql -At -d tenants -c "SELECT status FROM shared.tenants WHERE id = '$tenant'")
   [ "$status" = suspended ] || die "the tenant $tenant is ${status:-unknown}: only a suspended one can be removed"
-  # One that has not heard of it yet would make the tenant's schema again when it does.
+  version=$(sql -At -d tenants -c "SELECT status_version FROM shared.tenants WHERE id = '$tenant'")
+  # A service with a status change still to read would make the tenant's schema again when it does. "suspended" alone may
+  # be the time before the last.
   for database in $(service_databases); do
     with_status=$(status_tables "$database")
     for table in $with_status; do
-      status=$(sql -At -d "$database" -c "SELECT status FROM shared.$table WHERE tenant_id = '$tenant' AND status <> 'suspended'")
+      status=$(sql -At -d "$database" -c "SELECT status || ' at change ' || status_version || ' of $version' FROM shared.$table
+        WHERE tenant_id = '$tenant' AND (status <> 'suspended' OR status_version < $version)")
       [ -z "$status" ] || die "in $database the tenant $tenant is still $status: wait until the service has read the suspension"
+      # Nothing to refuse: a second run finds the tenant gone. In a first one the service has not even read that it exists.
+      known=$(sql -At -d "$database" -c "SELECT 1 FROM shared.$table WHERE tenant_id = '$tenant'")
+      [ -n "$known" ] || echo "$database: does not know the tenant"
     done
   done
   for database in $(service_databases); do

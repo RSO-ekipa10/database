@@ -112,7 +112,7 @@ done
 docker exec -i "$server" psql -X -q -v ON_ERROR_STOP=1 -U "$superuser" -d tenants << SQL
 SET ROLE tenants;
 CREATE SCHEMA shared;
-CREATE TABLE shared.tenants (id uuid PRIMARY KEY, status text NOT NULL);
+CREATE TABLE shared.tenants (id uuid PRIMARY KEY, status text NOT NULL, status_version integer NOT NULL DEFAULT 0);
 CREATE TABLE shared.memberships (tenant_id uuid REFERENCES shared.tenants, user_id text, PRIMARY KEY (tenant_id, user_id));
 ALTER TABLE shared.memberships ENABLE ROW LEVEL SECURITY;
 ALTER TABLE shared.memberships FORCE ROW LEVEL SECURITY;
@@ -258,10 +258,13 @@ query "$server" postgres "DROP DATABASE restore_check"
 
 say "4. remove one tenant everywhere"
 refused "an active tenant" "only a suspended one" "$work/secrets" tenant.sh remove "$a"
-query "$server" tenants "UPDATE shared.tenants SET status = 'suspended' WHERE id = '$a'"
-# A service that has not read the event yet.
+# Suspended, active again and suspended: payments has read all of it, audit nothing and then only the first.
+query "$server" tenants "UPDATE shared.tenants SET status = 'suspended', status_version = 3 WHERE id = '$a'"
+query "$server" payments "UPDATE shared.tenant_registry SET status_version = 3 WHERE tenant_id = '$a'"
 refused "a tenant that a service still holds for active" "in audit the tenant $a is still active" "$work/secrets" tenant.sh remove "$a"
 query "$server" audit "UPDATE shared.tenant_registry SET status = 'suspended', status_version = 1 WHERE tenant_id = '$a'"
+refused "a tenant whose last suspension a service has not read" "in audit the tenant $a is still suspended at change 1 of 3" "$work/secrets" tenant.sh remove "$a"
+query "$server" audit "UPDATE shared.tenant_registry SET status_version = 3 WHERE tenant_id = '$a'"
 # Somebody holds a table: the database is changed as a whole or not at all.
 docker exec "$server" psql -X -q -U "$superuser" -d payments -c "BEGIN; LOCK TABLE shared.links IN SHARE MODE; SELECT pg_sleep(16)" > /dev/null &
 holder=$!
@@ -282,7 +285,8 @@ done
 same "the other tenant's rows" "$(query "$server" payments "SELECT count(*) FROM $schema_b.entries")" 2
 same "memberships left" "$(query "$server" tenants "SELECT string_agg(user_id, ' ' ORDER BY user_id) FROM shared.memberships")" "both new"
 same "the tenant's own row stays as the record" "$(query "$server" tenants "SELECT status FROM shared.tenants WHERE id = '$a'")" suspended
-client "$work/secrets" tenant.sh remove "$a" > /dev/null
+client "$work/secrets" tenant.sh remove "$a" > "$work/again"
+grep -q '^audit: does not know the tenant$' "$work/again" || die "the second run does not say that audit no longer knows the tenant"
 echo "a second run is harmless"
 
 say "5. the whole dump into an empty server"
