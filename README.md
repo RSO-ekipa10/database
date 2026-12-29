@@ -358,7 +358,27 @@ market-data would take the new trades for old ones. So take both back from the s
 2. Restore and replace `trading`, then `market_data`.
 3. Delete the readers of `trading`, and those of `market-data` with `streams="MARKETS TENANTS"` only. Its reader of the stream
    TRADING has to stay where it is: read from the first event on, that stream has the trades that trading has forgotten.
-4. Delete the Pods of both, and let trading go on.
+4. Empty the stream TRADING. Otherwise it keeps the forgotten trades for 30 days, and should market-data ever read it from the
+   first event on, because its reader was deleted for another reason or got lost, they would count as real ones. While a reader
+   still has something to read, the command says so and changes nothing.
+5. Delete the Pods of both, and let trading go on.
+
+```bash
+kubectl exec -n prod deploy/market-data -- node --input-type=module -e '
+import { connect } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+const nc = await connect({ servers: process.env.NATS_URL });
+const { streams, consumers } = await jetstreamManager(nc);
+let left = 0;
+for await (const { name, num_pending, num_ack_pending } of consumers.list("TRADING")) {
+  left += num_pending + num_ack_pending;
+  if (num_pending + num_ack_pending > 0) console.log(name, "has", num_pending + num_ack_pending, "events to read: run this again later");
+}
+if (left === 0) console.log("events deleted:", (await streams.purge("TRADING")).purged);
+await nc.close();'
+```
+
+A restore of `audit` or `payments` alone within the next 30 days then misses what trading said before this.
 
 **When `tenants` alone went back**, the others know more than it does. It has forgotten suspensions, and a new one would count from
 the old number, which markets and trading ignore as out of date: tenants says "suspended", and the organization trades on. It has
