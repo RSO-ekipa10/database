@@ -46,7 +46,7 @@ jobs:
       contents: read
       id-token: write # not used here, but GitHub refuses the call without it: another job of the shared workflow asks
     # The commit of a release tag, moved by hand.
-    uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@94fb5a042b102581cd038f596bbcd57985ae606f # v1.9.4
+    uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@f833bcf4706b6845801a10ab1cff415a00c01466 # v1.9.5
     with:
       service: database # also the Helm release name and the prefix of the Secret database-env
       build-image: false
