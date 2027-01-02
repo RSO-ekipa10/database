@@ -39,7 +39,7 @@ jobs:
   pipeline:
     # Job "pipeline" calling the job "test" gives the check "pipeline / test" that the branch ruleset requires.
     # A push to main releases only when "chart-rules" passed; a pull request runs both and shows both results; a manual
-    # run has no "chart-rules" (it releases a commit that was checked on main already).
+    # run on main has no "chart-rules" (it releases a commit that was checked there already).
     needs: chart-rules
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.chart-rules.result == 'success') }}
     permissions:
@@ -58,9 +58,10 @@ jobs:
       release-app-key: ${{ secrets.RELEASE_APP_KEY }}
 
   chart-rules:
-    # The database's own checks in chart-ci.yml (its job id test gives "chart-rules / test"). A manual run only
-    # redeploys a commit that was checked on main already.
-    if: github.event_name != 'workflow_dispatch'
+    # The database's own checks in chart-ci.yml (its job id test gives "chart-rules / test"). A manual run on
+    # main only releases a commit that was checked there already. On a branch the checks have to run: GitHub takes a
+    # skipped required check for a passed one.
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main'
     permissions:
       contents: read
     uses: ./.github/workflows/chart-ci.yml
